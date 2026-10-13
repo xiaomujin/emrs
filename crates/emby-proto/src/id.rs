@@ -13,7 +13,7 @@ use crate::parse_item_id;
 /// ID 类型（命名空间）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdKind {
-    /// item（movie/series/season/episode），裸数字兼容归此项。
+    /// item（movie/series/season/episode）。裸数字**不**归此项：`parse_id` 一律拒绝裸数字。
     Item,
     /// library（媒体库）。
     Library,

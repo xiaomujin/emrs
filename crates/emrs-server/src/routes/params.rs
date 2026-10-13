@@ -272,11 +272,11 @@ pub fn library_parent_filter(raw: Option<&str>) -> Option<Option<i64>> {
 
 /// 解析后的通用 ID：`类型前缀` + `数字 id`。
 ///
-/// `i-/l-/p-/g-/s-{id}` 或裸数字（kind=`item`，旧客户端/缓存兼容）。
-/// 前缀区分命名空间：`i-`item / `l-`library / `p-`people / `g-`genre / `s-`studio。
+/// `i-/l-/p-/g-/s-/img-{id}`；裸数字一律不合法（与 [`emby::parse_id`] 同规）。
+/// 前缀区分命名空间：`i-`item / `l-`library / `p-`people / `g-`genre / `s-`studio / `img-`image。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedId {
-    /// 类型：`item` / `library` / `people` / `genre` / `studio`。
+    /// 类型：`item` / `library` / `people` / `genre` / `studio` / `image`。
     pub kind: &'static str,
     pub id: i64,
 }
