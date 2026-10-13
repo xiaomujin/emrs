@@ -10,7 +10,7 @@ use emrs_infra::stores::{ItemRow, ItemsStore};
 use emrs_server::emby::{ItemImageFlags, item_to_json};
 
 fn tmp_sqlite_dsn(tag: &str) -> String {
-    let dir = std::env::temp_dir().join(format!("emrs-tax-{tag}-{}", std::process::id()));
+    let dir = emrs_infra::test_support::temp_dir(&format!("tax-{tag}"));
     std::fs::create_dir_all(&dir).unwrap();
     let db = dir.join("test.db");
     format!(
@@ -181,8 +181,9 @@ async fn people_primary_image_flag() {
         !without.as_object().unwrap().contains_key("PrimaryImageTag"),
         "无头像不应输出 PrimaryImageTag"
     );
-    // tag 标识图片本身（img-{图片行 id}），仅作缓存标记；
-    // 客户端取图仍走 /Items/p-{id}/Images/Primary（person Id 前缀不变）。
+    // tag 标识图片本身（img-{图片行 id}），客户端取图时原样带在 ?tag= 上：
+    // GET /Items/p-{id}/Images/Primary?tag=img-{图片行 id}
+    // （路径段不参与查询，契约见 tests/images_route.rs）。
     assert_eq!(with["Id"], serde_json::json!(format!("p-{with_img_id}")));
 }
 

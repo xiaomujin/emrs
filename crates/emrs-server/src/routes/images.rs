@@ -1,7 +1,9 @@
 //! 图片域：`/Items/{id}/Images/{*image_path}`（匿名可访问）。
 //!
 //! 独立成域：注册点在公开组、实现曾寄居 Items 并靠 `pub(crate)` 回露，此处归位消除反向依赖。
-//! 默认（`http.image_proxy = false`）301 重定向到图片原始 URL，客户端直连上游省本机带宽；
+//! **查图只认 `?tag=img-{图片行 id}`**：`{id}` 与 `{*image_path}` 仅为匹配 Emby 客户端的
+//! URL 形状而注册，不参与查询（契约见 `tests/images_route.rs`）。
+//! 默认（`http.image_proxy = false`）308 重定向到图片原始 URL，客户端直连上游省本机带宽；
 //! 开启 `http.image_proxy` 后改为本机下载上游并返回（可按 maxWidth/maxHeight 缩放）。
 
 use axum::Router;
@@ -20,12 +22,14 @@ pub fn public() -> Router<AppState> {
 
 /// GET /Items/{id}/Images/{image_path}：图片端点。
 ///
-/// `{id}` 命名空间按类型前缀分流：`i-{id}`/裸数字 = item.id（movie/series/season/episode）；
-/// `p-{id}` = people.id（演员头像）。item.id 与 people.id 各表独立自增、数值会撞，
-/// 必须前缀区分。`l-/g-/s-` 库/类型/工作室暂无图片 → 404。
-/// `{image_path}` 通配：兼容 `Primary` / `Primary/0` / `primary.jpg` / `Primary/0.jpg`
-/// （Emby 客户端带索引或扩展名），内部取首段、剥 `.jpg`/`.png` 等扩展名后归一化类型；
-/// `/0` 索引取第 index 行（按 id 升序），与 `BackdropImageTags` 中 tag 顺序一一对应。
+/// **只认 `?tag=img-{图片行 id}`**（egress 在 `ImageTags.Primary` / `BackdropImageTags`
+/// 里发的就是它）：tag 经 [`crate::emby::parse_id`] 解析出 `IdKind::Image` + 行 id 后
+/// 直查 `item_image.path_url`，命中即重定向/代理，否则 404。
+///
+/// `{id}` 与 `{*image_path}` **仅为匹配 Emby 客户端的 URL 形状而注册，不参与查询**：
+/// 无论 `{id}` 是 `i-{n}` / `p-{n}` 还是不存在的前缀，只要 tag 命中就返回同一张图；
+/// 反之不带 tag（或 tag 非 `img-` 前缀）一律 404。item 与 people 的图片共用本端点，
+/// 靠图片行 id 区分，无需按 `{id}` 前缀分流。
 /// query 支持 `maxWidth`/`maxHeight`/`quality`（Emby 客户端缩放请求）。
 async fn item_image(
     State(st): State<AppState>,
@@ -76,7 +80,7 @@ async fn resolve_by_tag(st: &AppState, tag: Option<&str>) -> Option<String> {
         .filter(|u| !u.is_empty())
 }
 
-/// 返回图片：`http.image_proxy = false`（默认）301 重定向到原始 URL；
+/// 返回图片：`http.image_proxy = false`（默认）308 重定向到原始 URL；
 /// 开启时下载字节流并返回。URL 为空返回 404。
 /// `q.maxwidth`/`q.maxheight` 非空时按比例缩放后重新编码（jpg/webp），
 /// `q.quality` 控制 JPEG 质量（1-100，默认 90）。

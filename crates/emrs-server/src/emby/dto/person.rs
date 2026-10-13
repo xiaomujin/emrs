@@ -18,9 +18,10 @@ use emrs_infra::stores::taxonomy_store::{PersonBrief, PersonRow};
 /// `Overview` 仅 description 存在时发。
 /// PersonRow → Emby Person 详情 DTO（DTO 定义在 emby-proto，裁定 C11）。
 ///
-/// Id 用 `p-{id}` 前缀，与 `attach_taxonomy` 的 People 数组、`/Persons` 列表、
-/// `/Items/{id}/Images/p-{id}` 图片路由保持一致。`primary_image_id` 为人员头像
-/// 图片行 id（`item_image.parent_type='people'`，无则 None）；tag 标识图片本身。
+/// Id 用 `p-{id}` 前缀，与 `attach_taxonomy` 的 People 数组、`/Persons` 列表一致。
+/// `primary_image_id` 为人员头像图片行 id（`item_image.parent_type='people'`，无则 None）；
+/// 客户端取图时把 `ImageTags.Primary`（`img-{行 id}`）原样带在 `?tag=` 上——图片路由
+/// 只按该 tag 查库，不看路径里的 id。
 pub fn person_to_json(
     server_id: &str,
     person: &PersonRow,
