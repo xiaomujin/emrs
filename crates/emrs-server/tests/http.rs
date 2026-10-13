@@ -19,7 +19,7 @@ async fn test_state() -> AppState {
     // 独立 sqlite 临时库（原子计数器保证并发唯一；Windows 时钟粒度不够）
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("emrs-http-{}-{n}", std::process::id()));
+    let dir = emrs_infra::test_support::temp_dir(&format!("http-{n}"));
     std::fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("t.db");
     let dsn = format!(

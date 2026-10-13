@@ -15,7 +15,7 @@ use emrs_infra::stores::{ItemsStore, ResumeEntry};
 use emrs_server::emby::ResumeCardJson;
 
 fn tmp_sqlite_dsn(tag: &str) -> String {
-    let dir = std::env::temp_dir().join(format!("emrs-resume-{tag}-{}", std::process::id()));
+    let dir = emrs_infra::test_support::temp_dir(&format!("resume-{tag}"));
     std::fs::create_dir_all(&dir).unwrap();
     let db = dir.join("test.db");
     format!(

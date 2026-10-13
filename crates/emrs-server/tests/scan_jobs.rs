@@ -21,7 +21,7 @@ async fn test_state() -> AppState {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("emrs-scan-jobs-{}-{n}", std::process::id()));
+    let dir = emrs_infra::test_support::temp_dir(&format!("scan-jobs-{n}"));
     std::fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("t.db");
     let dsn = format!(
@@ -123,7 +123,7 @@ async fn admin_login(state: &AppState) -> String {
 fn make_library(strm_content: &str) -> std::path::PathBuf {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let root = std::env::temp_dir().join(format!("emrs-scan-jobs-lib-{}-{n}", std::process::id()));
+    let root = emrs_infra::test_support::temp_dir(&format!("scan-jobs-lib-{n}"));
     let movies = root.join("Movies");
     std::fs::create_dir_all(&movies).unwrap();
     std::fs::write(movies.join("Scan Movie (2026).strm"), strm_content).unwrap();

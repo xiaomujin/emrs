@@ -20,7 +20,7 @@ async fn test_state() -> AppState {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("emrs-cloud-{}-{n}", std::process::id()));
+    let dir = emrs_infra::test_support::temp_dir(&format!("cloud-{n}"));
     std::fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("t.db");
     let dsn = format!(
@@ -88,7 +88,7 @@ async fn test_state() -> AppState {
 async fn import_library(state: &AppState, strm_content: &str, lib_name: &str) {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let root = std::env::temp_dir().join(format!("emrs-cloud-lib-{}-{n}", std::process::id()));
+    let root = emrs_infra::test_support::temp_dir(&format!("cloud-lib-{n}"));
     let movies = root.join(lib_name).join("Movies");
     std::fs::create_dir_all(&movies).unwrap();
     std::fs::write(movies.join("Proxy Test (2026).strm"), strm_content).unwrap();

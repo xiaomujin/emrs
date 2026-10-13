@@ -11,6 +11,7 @@
 //! - [`filename`] / [`nfo`] / [`strm`] / [`probe`] / [`tmdb`]：扫描期解析与探测
 //! - [`watcher`]：库目录监听（notify + debounce，经 `ScanWaker` trait 反向唤醒 service）
 //! - [`block_cache`]：磁盘分块缓存（热点区间加速，filetime 淘汰）
+//! - [`test_support`]：集成测试共用工具（测试专用，生产路径不引用）
 
 pub mod auth_store;
 pub mod block_cache;
@@ -24,5 +25,6 @@ pub mod probe;
 pub mod scanner;
 pub mod stores;
 pub mod strm;
+pub mod test_support;
 pub mod tmdb;
 pub mod watcher;

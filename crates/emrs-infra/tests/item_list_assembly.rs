@@ -8,7 +8,7 @@ use emrs_core::config::StorageConfig;
 use emrs_infra::stores::{ItemRow, ItemsStore};
 
 fn tmp_sqlite_dsn(tag: &str) -> String {
-    let dir = std::env::temp_dir().join(format!("emrs-listasm-{tag}-{}", std::process::id()));
+    let dir = emrs_infra::test_support::temp_dir(&format!("listasm-{tag}"));
     std::fs::create_dir_all(&dir).unwrap();
     let db = dir.join("test.db");
     format!(

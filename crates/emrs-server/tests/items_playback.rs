@@ -22,7 +22,7 @@ async fn test_state() -> AppState {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("emrs-items-{}-{n}", std::process::id()));
+    let dir = emrs_infra::test_support::temp_dir(&format!("items-{n}"));
     std::fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("t.db");
     let dsn = format!(
@@ -92,7 +92,7 @@ async fn test_state() -> AppState {
 fn sample_library() -> std::path::PathBuf {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let root = std::env::temp_dir().join(format!("emrs-items-lib-{}-{n}", std::process::id()));
+    let root = emrs_infra::test_support::temp_dir(&format!("items-lib-{n}"));
 
     let movies = root.join("MediaLib").join("Movies");
     let s01 = root
@@ -917,10 +917,7 @@ async fn items_search_term_filters_with_series_types() {
 fn make_single_movie_lib(lib_name: &str, movie_name: &str) -> std::path::PathBuf {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let root = std::env::temp_dir().join(format!(
-        "emrs-items-latest-{lib_name}-{n}-{}",
-        std::process::id()
-    ));
+    let root = emrs_infra::test_support::temp_dir(&format!("items-latest-{lib_name}-{n}"));
     let dir = root.join(lib_name);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(

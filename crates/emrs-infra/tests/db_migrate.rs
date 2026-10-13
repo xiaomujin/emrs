@@ -25,7 +25,7 @@ const MIGRATIONS: &[&str] = &[
 const EXPECTED_TABLES: i64 = 21;
 
 fn tmp_sqlite_dsn(tag: &str) -> String {
-    let dir = std::env::temp_dir().join(format!("emrs-migrate-{tag}-{}", std::process::id()));
+    let dir = emrs_infra::test_support::temp_dir(&format!("migrate-{tag}"));
     std::fs::create_dir_all(&dir).unwrap();
     let db = dir.join("test.db");
     // Windows 绝对路径用 `sqlite:C:/...` 形式（`sqlite://` 会把盘符解析成 host）

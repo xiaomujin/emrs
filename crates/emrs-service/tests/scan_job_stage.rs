@@ -12,7 +12,7 @@ use emrs_service::importer::stages::ScanStage;
 
 #[tokio::test]
 async fn scan_job_lifecycle_transitions() {
-    let dir = std::env::temp_dir().join(format!("emrs-sjl-{}", std::process::id()));
+    let dir = emrs_infra::test_support::temp_dir("sjl");
     std::fs::create_dir_all(&dir).unwrap();
     let dsn = format!(
         "sqlite:{}?mode=rwc",
@@ -81,7 +81,7 @@ async fn scan_job_lifecycle_transitions() {
 async fn rescan_after_title_change_does_not_duplicate_items() {
     use emrs_infra::scanner::Scanner;
 
-    let dir = std::env::temp_dir().join(format!("emrs-rescan-{}-{}", std::process::id(), "t"));
+    let dir = emrs_infra::test_support::temp_dir("rescan-t");
     let _ = std::fs::remove_dir_all(&dir);
     let lib = dir.join("MediaLib");
     let season_dir = lib.join("Demo Show").join("Season 1");
@@ -191,7 +191,7 @@ async fn rescan_after_title_change_does_not_duplicate_items() {
 async fn add_episode_file_to_scraped_series_no_duplicate_series() {
     use emrs_infra::scanner::Scanner;
 
-    let dir = std::env::temp_dir().join(format!("emrs-rescan-{}-add", std::process::id()));
+    let dir = emrs_infra::test_support::temp_dir("rescan-add");
     let _ = std::fs::remove_dir_all(&dir);
     let lib = dir.join("MediaLib");
     let season_dir = lib.join("Demo Show").join("Season 1");
@@ -268,7 +268,7 @@ async fn add_episode_file_to_scraped_series_no_duplicate_series() {
 async fn season_zero_folder_is_not_merged_into_season_one() {
     use emrs_infra::scanner::Scanner;
 
-    let dir = std::env::temp_dir().join(format!("emrs-rescan-{}-s00", std::process::id()));
+    let dir = emrs_infra::test_support::temp_dir("rescan-s00");
     let _ = std::fs::remove_dir_all(&dir);
     let lib = dir.join("MediaLib");
     let s1 = lib.join("Demo Show").join("Season 1");
@@ -325,7 +325,7 @@ async fn season_zero_folder_is_not_merged_into_season_one() {
 async fn nfo_metadata_populates_taxonomy_and_scalars() {
     use emrs_infra::scanner::Scanner;
 
-    let dir = std::env::temp_dir().join(format!("emrs-nfo-{}", std::process::id()));
+    let dir = emrs_infra::test_support::temp_dir("nfo");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("The Movie 2020.strm"), b"http://x/movie.mp4\n").unwrap();
