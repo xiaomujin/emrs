@@ -146,42 +146,6 @@ pub async fn image_primary_batch(db: &Db, relation_ids: &[i64]) -> Result<HashMa
     Ok(out)
 }
 
-/// 查询 Season/Episode 的上级 item 指定类型图片 URL。
-/// `item_type`：`season` / `episode`（DB 小写）；其余返回 None。
-/// 季/集无自有图片时回退到上级 series item。
-/// `index`：透传给 [`get_image_path`]，上级同类型多行时取第 index 行。
-pub async fn get_parent_image_path(
-    db: &Db,
-    item_type: &str,
-    id: i64,
-    image_type: &str,
-    index: i64,
-) -> Result<Option<String>> {
-    // 新表 item 自引用：season.parent_id = series_id，episode.parent_id = season_id。
-    // 季/集无自有图片时回退到上级 series item。
-    let sql = match item_type {
-        "season" => "SELECT parent_id FROM item WHERE id = ? AND type = 'season' LIMIT 1",
-        "episode" => {
-            "SELECT season_item.id \
-             FROM item ep JOIN item season_item ON season_item.id = ep.parent_id \
-             WHERE ep.id = ? AND ep.type = 'episode' LIMIT 1"
-        }
-        _ => return Ok(None),
-    };
-    let parent_id: Option<i64> = sqlx::query_scalar(sql)
-        .bind(id)
-        .fetch_optional(db.pool())
-        .await
-        .context("query parent item")?;
-    match parent_id {
-        Some(pid) if pid > 0 => {
-            let row = get_image_path(db, "item", pid, image_type, index).await?;
-            Ok(row.map(|(_, path)| path))
-        }
-        _ => Ok(None),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // item_image 写路径（I1：本模块是 item_image 唯一写者）。
 // 由 importer 扫描/刮削挂载图片时调用；失败静默忽略（与迁移前逐字一致）。

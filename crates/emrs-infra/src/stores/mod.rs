@@ -375,16 +375,6 @@ impl ItemsStore {
         item_store::child_counts_batch(db, items, user_id).await
     }
 
-    pub async fn get_parent_image_path(
-        db: &Db,
-        item_type: &str,
-        id: i64,
-        image_type: &str,
-        index: i64,
-    ) -> anyhow::Result<Option<String>> {
-        image_store::get_parent_image_path(db, item_type, id, image_type, index).await
-    }
-
     /// 按指定 item id 集合过滤（`ListItemIds` 参数，BoxSet/合集内容）。
     pub async fn list_items_by_ids(
         db: &Db,
