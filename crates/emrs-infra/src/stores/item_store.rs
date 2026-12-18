@@ -35,6 +35,7 @@ pub struct PendingScrapeRow {
 }
 
 /// 领取一批待刮削条目（series 优先于 movie；子级从不入队），带当前尝试次数。
+/// 读取失败时记录错误并返回空批（状态写入失败的可见性由条件迁移函数保证）。
 pub async fn claim_pending_scrape(db: &Db, batch: i64) -> Vec<PendingScrapeRow> {
     sqlx::query_as::<_, PendingScrapeRow>(
         "SELECT id, title, type AS item_type, date_air, tmdb_id, \
@@ -46,44 +47,26 @@ pub async fn claim_pending_scrape(db: &Db, batch: i64) -> Vec<PendingScrapeRow> 
     .bind(batch)
     .fetch_all(db.pool())
     .await
-    .unwrap_or_default()
-}
-
-/// 置单个 item 的 scrape 状态（记 `updated_at`）。
-pub async fn set_scrape_status(db: &Db, item_id: i64, status: &str) {
-    let _ = sqlx::query("UPDATE item SET scrape_status = ?, updated_at = ? WHERE id = ?")
-        .bind(status)
-        .bind(emrs_core::emby::format_time_now())
-        .bind(item_id)
-        .execute(db.pool())
-        .await;
-}
-
-/// `scrape_attempts + 1` 并置状态（异常退避保持 pending / 达上限转 failed）。
-pub async fn bump_scrape_attempt(db: &Db, item_id: i64, status: &str) {
-    let _ = sqlx::query(
-        "UPDATE item SET scrape_attempts = scrape_attempts + 1, \
-         scrape_status = ?, updated_at = ? WHERE id = ?",
-    )
-    .bind(status)
-    .bind(emrs_core::emby::format_time_now())
-    .bind(item_id)
-    .execute(db.pool())
-    .await;
+    .unwrap_or_else(|e| {
+        tracing::error!(error = %e, "领取待刮削条目失败");
+        Vec::new()
+    })
 }
 
 /// 把 series 的直属 season 与其下 episode 批量置为给定状态（两级，方言安全子查询）。
-pub async fn cascade_scrape_status(db: &Db, series_id: i64, status: &str) {
+/// 任一语句失败即返回错误，由调用方记录（状态写入失败需可观测）。
+pub async fn cascade_scrape_status(db: &Db, series_id: i64, status: &str) -> Result<()> {
     let now = emrs_core::emby::format_time_now();
-    let _ = sqlx::query(
+    sqlx::query(
         "UPDATE item SET scrape_status = ?, updated_at = ? WHERE parent_id = ? AND type = 'season'",
     )
     .bind(status)
     .bind(&now)
     .bind(series_id)
     .execute(db.pool())
-    .await;
-    let _ = sqlx::query(
+    .await
+    .context("级联剧集下季状态失败")?;
+    sqlx::query(
         "UPDATE item SET scrape_status = ?, updated_at = ? \
          WHERE type = 'episode' AND parent_id IN \
          (SELECT id FROM item WHERE parent_id = ? AND type = 'season')",
@@ -92,7 +75,9 @@ pub async fn cascade_scrape_status(db: &Db, series_id: i64, status: &str) {
     .bind(&now)
     .bind(series_id)
     .execute(db.pool())
-    .await;
+    .await
+    .context("级联剧集下集状态失败")?;
+    Ok(())
 }
 
 /// 崩溃恢复：把残留 `scraping` 全部复位为 `pending`，返回受影响行数。

@@ -241,3 +241,256 @@ async fn tree_children_requires_param() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 }
+
+/// 种入一部已刮削、带旧标识/文本元数据/分类关联/图片的电影；返回其 id。
+async fn seed_identified_movie(state: &AppState, library_id: i64, title: &str) -> i64 {
+    let pool = state.db.pool();
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO item (type, library_id, title, tmdb_id, imdb_id, tvdb_id, \
+         scrape_status, scrape_attempts, description, tagline, end_date, runtime, \
+         community_rating, official_rating) \
+         VALUES ('movie', ?, ?, '999', 'tt-old', 'tv-old', 'scraped', 3, \
+                 '旧简介', '旧标语', '2020-01-01', 5400, 5.5, 'PG') RETURNING id",
+    )
+    .bind(library_id)
+    .bind(title)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO genre (name) VALUES ('旧分类')")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO item_genre (item_id, genre_id) \
+         SELECT ?, id FROM genre WHERE name = '旧分类' LIMIT 1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO item_image (parent_type, parent_id, image_type, path_url) \
+         VALUES ('item', ?, 'primary', 'http://img/old.jpg')",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+/// 通过真实管理端路由 POST 手动识别请求，返回状态码与 JSON 响应体。
+async fn post_identify(state: &AppState, token: &str, id: i64, body: Value) -> (StatusCode, Value) {
+    let app = router(state.clone());
+    let res = app
+        .oneshot(
+            Request::post(format!("/admin/library/items/{id}/identify"))
+                .header("X-Emby-Token", token)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// 读取手动识别相关的条目字段与关联/图片计数。
+async fn identify_snapshot(
+    state: &AppState,
+    id: i64,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    i64,
+    Option<String>,
+    i64,
+    i64,
+) {
+    let pool = state.db.pool();
+    let row: (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        i64,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT tmdb_id, imdb_id, tvdb_id, scrape_status, scrape_attempts, description \
+             FROM item WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let genres: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM item_genre WHERE item_id = ?")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let images: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM item_image WHERE parent_id = ? AND parent_type = 'item'",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    (row.0, row.1, row.2, row.3, row.4, row.5, genres, images)
+}
+
+/// 管理端手动识别：仅接受正数 TMDB ID；非法输入 400 且不得清理旧元数据或改状态。
+#[tokio::test]
+async fn identify_rejects_invalid_tmdb_ids_without_touching_item() {
+    let state = test_state().await;
+    let token = admin_login(&state).await;
+    let (lib, _, _, _, _) = seed_hierarchy(&state).await;
+    let id = seed_identified_movie(&state, lib, "Identify Invalid").await;
+    let before = identify_snapshot(&state, id).await;
+    assert_eq!(before.0.as_deref(), Some("999"));
+    assert_eq!(before.3, "scraped");
+
+    for raw in [
+        "",
+        "abc",
+        "0",
+        "-5",
+        "12abc",
+        "1.5",
+        " 550 ",
+        "9223372036854775808",
+    ] {
+        let (status, _) = post_identify(&state, &token, id, json!({ "tmdb_id": raw })).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "非法 tmdb_id {raw:?} 应返回 400"
+        );
+        assert_eq!(
+            identify_snapshot(&state, id).await,
+            before,
+            "非法 tmdb_id {raw:?} 不得改动条目、关联或图片"
+        );
+    }
+}
+
+/// 合法手动识别：同一事务里更新为正数 ID/pending 并清旧元数据；clear_metadata=false 保留关联。
+#[tokio::test]
+async fn identify_updates_and_clears_old_metadata() {
+    let state = test_state().await;
+    let token = admin_login(&state).await;
+    let (lib, _, _, _, _) = seed_hierarchy(&state).await;
+    let id = seed_identified_movie(&state, lib, "Identify Valid").await;
+    let (status, body) = post_identify(&state, &token, id, json!({ "tmdb_id": "550" })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["id"], json!(id));
+    assert_eq!(body["tmdb_id"], json!("550"));
+    assert_eq!(body["scrape_status"], json!("pending"));
+    let snap = identify_snapshot(&state, id).await;
+    assert_eq!(snap.0.as_deref(), Some("550"), "tmdb_id 应更新为指定值");
+    assert_eq!(
+        (snap.1.as_deref(), snap.2.as_deref()),
+        (None, None),
+        "旧 imdb/tvdb 应清空"
+    );
+    assert_eq!(
+        (snap.3.as_str(), snap.4),
+        ("pending", 0),
+        "应重置为 pending 且尝试归零"
+    );
+    assert_eq!(snap.5, None, "旧简介应清空");
+    assert_eq!((snap.6, snap.7), (0, 0), "旧分类关联与图片应清空");
+    #[derive(sqlx::FromRow)]
+    struct ClearedFields {
+        runtime: Option<i64>,
+        community_rating: Option<f64>,
+        tagline: Option<String>,
+        official_rating: Option<String>,
+        end_date: Option<String>,
+    }
+    let cleared: ClearedFields = sqlx::query_as(
+        "SELECT runtime, community_rating, tagline, official_rating, end_date FROM item WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_one(state.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(cleared.runtime, None);
+    assert_eq!(cleared.community_rating, None);
+    assert_eq!(cleared.tagline, None);
+    assert_eq!(cleared.official_rating, None);
+    assert_eq!(cleared.end_date, None);
+
+    let keep_id = seed_identified_movie(&state, lib, "Identify Keep").await;
+    let (status, _) = post_identify(
+        &state,
+        &token,
+        keep_id,
+        json!({ "tmdb_id": "551", "clear_metadata": false }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let snap = identify_snapshot(&state, keep_id).await;
+    assert_eq!(snap.0.as_deref(), Some("551"));
+    assert_eq!((snap.3.as_str(), snap.4), ("pending", 0));
+    assert_eq!(
+        snap.5.as_deref(),
+        Some("旧简介"),
+        "clear_metadata=false 应保留文本元数据"
+    );
+    assert_eq!(
+        (snap.6, snap.7),
+        (1, 1),
+        "clear_metadata=false 应保留关联与图片"
+    );
+}
+
+/// 手动识别的事务原子性：清旧中途失败必须全部回滚，状态只在提交后生效。
+#[tokio::test]
+async fn identify_rolls_back_all_changes_when_clearing_fails() {
+    let state = test_state().await;
+    let token = admin_login(&state).await;
+    let (lib, _, _, _, _) = seed_hierarchy(&state).await;
+    let id = seed_identified_movie(&state, lib, "Identify Rollback").await;
+    let before = identify_snapshot(&state, id).await;
+    sqlx::query(
+        "CREATE TRIGGER fail_identify_image BEFORE DELETE ON item_image \
+         BEGIN SELECT RAISE(ABORT, 'image boom'); END",
+    )
+    .execute(state.db.pool())
+    .await
+    .unwrap();
+    let (status, _) = post_identify(&state, &token, id, json!({ "tmdb_id": "550" })).await;
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "清旧失败应返回 500"
+    );
+    assert_eq!(
+        identify_snapshot(&state, id).await,
+        before,
+        "事务失败必须回滚 tmdb_id/pending/文本清理以及先前已执行的分类删除"
+    );
+}
+
+/// 手动识别仅接受 movie/series；不存在的条目、季或集返回 404 且不改数据。
+#[tokio::test]
+async fn identify_rejects_missing_or_child_items() {
+    let state = test_state().await;
+    let token = admin_login(&state).await;
+    let (_lib, _series, _season, episode, _movie) = seed_hierarchy(&state).await;
+    for id in [episode, 999_999] {
+        let (status, _) = post_identify(&state, &token, id, json!({ "tmdb_id": "550" })).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "id {id} 不应可手动识别");
+    }
+    let snap = identify_snapshot(&state, episode).await;
+    assert_eq!(snap.0, None);
+    assert_eq!(snap.3, "pending");
+}

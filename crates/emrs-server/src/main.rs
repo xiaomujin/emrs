@@ -129,6 +129,9 @@ async fn main() -> Result<()> {
 
     // 流水线启动（构造在 watcher 之前，见上）
     pipeline.start();
+    // HTTP 关闭后用于终止目录监听并有限等待后台流水线退出。
+    let shutdown_watcher = watcher.clone();
+    let shutdown_pipeline = pipeline.clone();
 
     let state = AppState {
         db,
@@ -155,14 +158,20 @@ async fn main() -> Result<()> {
     let addr = listener.local_addr().context("获取监听地址失败")?;
     tracing::info!(listen = %addr, "emrs-server 启动");
 
-    axum::serve(
+    let serve_result = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal())
     .await
-    .context("服务退出")?;
+    .context("服务退出");
 
+    // HTTP 已停止接收新请求并排空在途请求（或服务提前退出）：先终止目录监听，
+    // 再有限等待流水线退出，避免遗留监听和后台任务。
+    shutdown_watcher.stop().await;
+    shutdown_pipeline.shutdown().await;
+
+    serve_result?;
     Ok(())
 }
 

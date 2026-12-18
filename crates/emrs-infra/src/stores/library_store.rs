@@ -10,6 +10,40 @@ use anyhow::{Context, Result};
 use super::{LibraryView, insert};
 use crate::db::Db;
 
+/// 管理端扫描入队所需的媒体库标识（id + 展示名）。
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ScanLibraryRow {
+    /// 媒体库 id。
+    pub id: i64,
+    /// 媒体库名称（扫描批次 summary.roots 的展示值）。
+    pub name: String,
+}
+
+/// 列出至少绑定了一个挂载点的媒体库（按 id 升序），供扫描批次按库创建任务。
+pub async fn list_scan_libraries(db: &Db) -> Result<Vec<ScanLibraryRow>> {
+    sqlx::query_as::<_, ScanLibraryRow>(
+        "SELECT l.id, l.name FROM library l \
+         WHERE EXISTS (SELECT 1 FROM library_path lp WHERE lp.library_id = l.id) \
+         ORDER BY l.id",
+    )
+    .fetch_all(db.pool())
+    .await
+    .context("查询可扫描媒体库失败")
+}
+
+/// 按已登记的挂载点精确路径查询所属媒体库；未登记返回 None。
+pub async fn find_scan_library_by_path(db: &Db, path: &str) -> Result<Option<ScanLibraryRow>> {
+    sqlx::query_as::<_, ScanLibraryRow>(
+        "SELECT l.id, l.name FROM library l \
+         JOIN library_path lp ON lp.library_id = l.id \
+         WHERE lp.path = ? LIMIT 1",
+    )
+    .bind(path)
+    .fetch_optional(db.pool())
+    .await
+    .context("按路径查询可扫描媒体库失败")
+}
+
 /// 合法 CollectionType 值列表（按 Emby 协议定义）。
 pub const COLLECTION_TYPES: &[&str] = &[
     "movies",

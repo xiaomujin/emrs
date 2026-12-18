@@ -1,17 +1,16 @@
-//! Stage 2: Probe — 轮询 media_source.status='pending'，调 ffprobe 写
-//! `media_source.metadata`/`chapters` 后置 'ok'；ffprobe 失败置 'failed'
-//! （播放链路不读 status，failed 行照常 DirectPlay；重扫或 admin force 可复位）。
-//! 仅处理 protocol='file' 的本地源（http/strm 直链无可探文件）。
-//! scanner/mod.rs `probe_media_source` 复用；时长用 probe.rs 纯头部解析。
+//! Stage 2: Probe — 轮询 media_source.status='pending'，经统一 Scanner 流程调 ffprobe
+//! 写 `media_source.metadata`/`chapters` 后置 'ok'；失败按历史结果保护规则置 'failed'
+//! 或保留好结果（播放链路不读 status，failed 行照常 DirectPlay；重扫或 admin force 可复位）。
+//! 仅处理 protocol='file' 的本地源（http/strm 直链由播放期后台回填）。
 
 use std::sync::Arc;
 
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
-use emrs_core::playback::local_file_path;
 use emrs_infra::db::Db;
-use emrs_infra::scanner::Scanner;
+use emrs_infra::probe::DEFAULT_PROBE_TIMEOUT;
+use emrs_infra::scanner::{ProbeOutcome, Scanner};
 use emrs_infra::stores::media_store;
 
 /// 探测阶段：轮询 status='pending' 的 media_source，调 ffprobe 写 `media_source.metadata`。
@@ -52,53 +51,63 @@ impl ProbeStage {
 
     /// 轮询 pending 的本地媒体源并发探测。返回 (总数, 成功, 失败)。
     pub async fn run_pending(&self, batch_size: i64) -> (usize, usize, usize) {
-        let rows = media_store::list_pending_file_sources(&self.db, batch_size).await;
-        if rows.is_empty() {
+        let source_ids = match media_store::list_pending_file_source_ids(&self.db, batch_size).await
+        {
+            Ok(ids) => ids,
+            Err(error) => {
+                warn!(error = %error, "读取待探测本地源失败");
+                return (0, 0, 0);
+            }
+        };
+        if source_ids.is_empty() {
             return (0, 0, 0);
         }
+        debug!(pending = source_ids.len(), "probe 待探测队列已读取");
 
         let mut total = 0usize;
         let mut ok_count = 0usize;
         let mut fail_count = 0usize;
 
-        // 按 concurrency 分块并发：块内 JoinSet 齐发、块间串行，
-        // 在飞 ffprobe 进程数恒 <= concurrency。join 错误（panic）的行仍是
-        // pending，下个 tick 自然重试。
-        for chunk in rows.chunks(self.concurrency) {
+        // 按 concurrency 分块并发：块内 JoinSet 齐发、块间串行；ffprobe 进程另有
+        // 全局共享 semaphore，覆盖自动、手动与播放回填，不会随调用方数量无限启动。
+        for chunk in source_ids.chunks(self.concurrency) {
             let mut set = JoinSet::new();
-            for row in chunk {
-                let ms_id = row.id;
-                let path = row.path.clone();
-                let remote_path = row.remote_path.clone();
+            for &ms_id in chunk {
                 let db = self.db.clone();
                 set.spawn(async move {
-                    let Some(raw_path) = path.or(remote_path) else {
-                        // 无本地路径的 file 源属于脏数据：直接判失败，避免滞留 pending
-                        warn!(media_source_id = ms_id, "file 协议源缺少 path，标记 failed");
-                        media_store::mark_source_failed(&db, ms_id).await;
-                        return (ms_id, false);
-                    };
-                    // 旧库的本地 path 可能带 file:// / Windows verbatim 前缀，先统一解释。
-                    let p = local_file_path(&raw_path);
                     // probe 不触 TMDB，Scanner key 恒空
                     let scanner = Scanner::new(db, String::new());
-                    let ok = scanner.probe_media_source(ms_id, p.as_ref()).await;
-                    (ms_id, ok)
+                    let outcome = scanner
+                        .probe_pending_media_source(ms_id, DEFAULT_PROBE_TIMEOUT)
+                        .await;
+                    (ms_id, outcome)
                 });
             }
             while let Some(res) = set.join_next().await {
-                total += 1;
                 match res {
-                    Ok((_, true)) => ok_count += 1,
-                    Ok((_, false)) => fail_count += 1,
-                    Err(e) => warn!(error = %e, "probe 任务异常"),
+                    Ok((_, Ok(ProbeOutcome::Updated | ProbeOutcome::Unchanged))) => {
+                        total += 1;
+                        ok_count += 1;
+                    }
+                    Ok((_, Ok(ProbeOutcome::Failed | ProbeOutcome::Missing))) => {
+                        total += 1;
+                        fail_count += 1;
+                    }
+                    Ok((ms_id, Ok(ProbeOutcome::Superseded))) => {
+                        total += 1;
+                        debug!(media_source_id = ms_id, "probe 结果因源已变更而跳过");
+                    }
+                    Ok((ms_id, Err(error))) => {
+                        total += 1;
+                        fail_count += 1;
+                        warn!(media_source_id = ms_id, error = %error, "probe 落库失败");
+                    }
+                    Err(error) => warn!(error = %error, "probe 任务异常"),
                 }
             }
 
-            // 批次之间主动 checkpoint + 让出写锁：探测期间每 chunk 会连续
-            // UPDATE media_source，让认证/HTTP 读有机会插队（yield_ms=0 时跳过）。
+            // 批次之间仍让出写锁给认证/HTTP 读，但不再每小批次强制截断 WAL。
             if self.yield_ms > 0 {
-                let _ = self.db.checkpoint_truncate().await;
                 tokio::time::sleep(std::time::Duration::from_millis(self.yield_ms)).await;
             }
         }

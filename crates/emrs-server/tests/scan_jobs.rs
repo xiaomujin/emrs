@@ -428,3 +428,93 @@ async fn scrape_job_lifecycle_without_key() {
 
     let _ = std::fs::remove_dir_all(&lib);
 }
+
+/// 以管理端 token 发请求，返回状态码与解析后的 JSON 体（无 JSON 体时为 Null）。
+async fn admin_call(app: &axum::Router, token: &str, req: Request<Body>) -> (StatusCode, Value) {
+    let res = app.clone().oneshot(auth(req, token)).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, body)
+}
+
+/// 以管理端 token GET 指定路径，返回状态码与解析后的 JSON 体（无 JSON 体时为 Null）。
+async fn admin_get(app: &axum::Router, token: &str, path: &str) -> (StatusCode, Value) {
+    admin_call(app, token, Request::get(path).body(Body::empty()).unwrap()).await
+}
+
+/// 回归：单库多挂载点扫描按一个批次结算，进程重启后仍可按原 UUID 查询结果。
+#[tokio::test]
+async fn scan_job_batch_survives_restart() {
+    let state = test_state().await;
+    let token = admin_login(&state).await;
+    let root_a = make_library("http://127.0.0.1:9100/mount-a.mp4");
+    let root_b = make_library("http://127.0.0.1:9100/mount-b.mp4");
+    // 两个挂载点各放一部不同片名的真实 STRM；复用 make_library 后改名避免同片合并。
+    std::fs::rename(
+        root_b.join("Movies").join("Scan Movie (2026).strm"),
+        root_b.join("Movies").join("Second Movie (2026).strm"),
+    )
+    .unwrap();
+    let app = router(state.clone());
+
+    let (status, _) = admin_call(
+        &app,
+        &token,
+        Request::post("/admin/libraries")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "name": "多挂载点库",
+                    "paths": [root_a.display().to_string(), root_b.display().to_string()],
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "单库两个挂载点应创建成功");
+
+    let (status, body) = admin_call(
+        &app,
+        &token,
+        Request::post("/admin/library/scan/start")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let job_id = body["job_id"].as_str().unwrap().to_string();
+    let job_path = format!("/admin/library/scan/{job_id}");
+    let fin = poll_job_until(&app, &token, &job_path).await;
+    assert_eq!(fin["status"], "completed", "多挂载点扫描应完成：{fin}");
+    assert_eq!(fin["summary"]["media"], 2);
+    assert_eq!(fin["summary"]["jobs"], 1);
+
+    // 同一 DB、新 JobManager 的 Router 模拟重启，原 UUID 仍应查询到原结果。
+    let mut restarted_state = state.clone();
+    restarted_state.jobs = Arc::new(emrs_service::job::JobManager::new());
+    let restarted = router(restarted_state);
+    let (status, after) = admin_get(&restarted, &token, &job_path).await;
+    assert_eq!(status, StatusCode::OK, "重启后应按原 UUID 查到原任务");
+    assert_eq!(
+        after["status"], "completed",
+        "重启后任务结果应保留：{after}"
+    );
+    assert_eq!(after["summary"]["media"], 2);
+    assert_eq!(after["summary"]["jobs"], 1);
+
+    // 无效 / 未知任务保持原有契约：非法 UUID → 400，不存在的 UUID → 404。
+    let (status, _) = admin_get(&restarted, &token, "/admin/library/scan/not-a-uuid").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "非法任务 id 应 400");
+    let (status, _) = admin_get(
+        &restarted,
+        &token,
+        "/admin/library/scan/00000000-0000-0000-0000-000000000000",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "未知任务 id 应 404");
+
+    let _ = std::fs::remove_dir_all(&root_a);
+    let _ = std::fs::remove_dir_all(&root_b);
+}

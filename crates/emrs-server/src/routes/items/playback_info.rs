@@ -101,16 +101,15 @@ fn should_backfill(path_type: Option<&str>, file_metadata: Option<&str>) -> bool
 
 /// strm 播放请求命中缺流信息源时，后台异步 ffprobe 回填（当前请求不阻塞）。
 ///
-/// 复用 `Scanner::probe_media_source`：ffprobe 原生支持 http(s) URL，
-/// 内部时长先走 MP4/MKV 头部解析（对 URL 打开失败自动回落 `format.duration`），
+/// 复用统一 `Scanner::probe_media_source_with_timeout`：ffprobe 原生支持 http(s) URL，
+/// 远端源不读本地文件，直接以 ffprobe `format.duration` 回填时长；
 /// 结果经 UPDATE 写回 `media_source.metadata`/`chapters`/`file_duration`/
 /// `container` 并置 `status='ok'/'failed'`（播放链路不读 status，不受影响）。
 /// 同条目下次请求或列表/详情即有完整流信息与时长。
 ///
 /// 并发去重：`STRM_PROBING` 持在途 media_source.id，命中即跳过；完成后移除。
-/// 探测经 `strm_probe_timeout_secs` 超时兜底（`probe_media_checked` 已加
-/// `kill_on_drop`，超时能真正回收 ffprobe 子进程）。开关 `strm_probe_backfill`
-/// 关闭时直接跳过。
+/// 网络探测沿用 `strm_probe_timeout_secs`；ffprobe 内统一使用共享并发槽、真实超时与
+/// `kill_on_drop`，快照落库保护换源后的旧结果。开关 `strm_probe_backfill` 关闭时跳过。
 fn spawn_strm_probe(st: &AppState, media: &MediaSourceRow) {
     if !st.cfg.playback.strm_probe_backfill {
         return;
@@ -118,9 +117,9 @@ fn spawn_strm_probe(st: &AppState, media: &MediaSourceRow) {
     let Some(media_id) = media.media_id else {
         return;
     };
-    let Some(url) = media.path_url.as_deref().filter(|u| !u.is_empty()) else {
+    if !media.path_url.as_deref().is_some_and(|url| !url.is_empty()) {
         return;
-    };
+    }
     if !should_backfill(media.path_type.as_deref(), media.file_metadata.as_deref()) {
         return;
     }
@@ -133,9 +132,18 @@ fn spawn_strm_probe(st: &AppState, media: &MediaSourceRow) {
 
     let scanner = emrs_infra::scanner::Scanner::new(st.db.clone(), String::new());
     let timeout = Duration::from_secs(st.cfg.playback.strm_probe_timeout_secs.max(1));
-    let url = url.to_string();
     tokio::spawn(async move {
-        let _ = tokio::time::timeout(timeout, scanner.probe_media_source(media_id, &url)).await;
+        match scanner
+            .probe_media_source_with_timeout(media_id, timeout)
+            .await
+        {
+            Ok(outcome) => {
+                tracing::debug!(media_source_id = media_id, ?outcome, "strm probe finished");
+            }
+            Err(error) => {
+                tracing::warn!(media_source_id = media_id, error = %error, "strm probe failed");
+            }
+        }
         // 探测完成（成功/失败/超时）都释放去重位：坏链下次播放可再试
         STRM_PROBING
             .lock()

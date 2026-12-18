@@ -8,6 +8,7 @@
 //! 定位/下载，见 [`probe_streams`]）解析；不可用时返回空列表。
 
 use std::path::Path;
+use std::time::Duration;
 
 use crate::stores::StreamInfo;
 
@@ -319,12 +320,41 @@ pub async fn probe_media(path: &Path) -> ProbeMedia {
     probe_media_checked(path).await.unwrap_or_default()
 }
 
-/// 带失败原因的全量探测。`Err(reason)` 表示 ffprobe 缺失 / 执行失败 / 非零退出 /
-/// 输出损坏；`Ok` 含"正常执行但未解析出可识别流"的空结果——两者区分开，
-/// 供 Probe 阶段写 `media_source.status='ok'/'failed'`。
+/// 本地媒体探测的默认总超时（秒）；网络直链由播放配置传入专属超时。
+pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 所有探测入口共用的 ffprobe 进程并发槽，防止多个任务并发时无限创建子进程。
+static FFPROBE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// 使用默认超时执行带失败原因的全量探测。
 pub async fn probe_media_checked(path: &Path) -> Result<ProbeMedia, String> {
+    probe_media_checked_with_timeout(path, DEFAULT_PROBE_TIMEOUT).await
+}
+
+/// 在全局并发槽与真实超时内执行 ffprobe，超时丢弃 future 时经 `kill_on_drop` 回收子进程。
+///
+/// 等待并发槽与读取进程输出共用同一截止时间；超时或调用方取消都不会留下孤儿进程。
+///
+/// # Errors
+///
+/// ffprobe 缺失、等待并发槽/执行超时、进程非零退出、输出无法解析时返回原因。
+pub async fn probe_media_checked_with_timeout(
+    path: &Path,
+    timeout: Duration,
+) -> Result<ProbeMedia, String> {
     let bin = locate_ffprobe().ok_or_else(|| "ffprobe 不可用".to_string())?;
-    let output = tokio::process::Command::new(&bin)
+    let deadline = tokio::time::Instant::now() + timeout;
+    let timeout_error = || format!("ffprobe 超时（{} ms）", timeout.as_millis());
+    let _permit = tokio::time::timeout_at(deadline, FFPROBE_SLOTS.acquire())
+        .await
+        .map_err(|_| timeout_error())?
+        .map_err(|_| "ffprobe 并发槽已关闭".to_string())?;
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(timeout_error());
+    }
+    let mut command = tokio::process::Command::new(&bin);
+    command
         .args([
             "-v",
             "error",
@@ -335,11 +365,11 @@ pub async fn probe_media_checked(path: &Path) -> Result<ProbeMedia, String> {
             "-show_chapters",
         ])
         .arg(path)
-        // 丢弃 future（如外层 timeout 触发）时杀掉 ffprobe 子进程，
-        // 避免网络挂死的探测进程随调用方 drop 泄漏累积。
-        .kill_on_drop(true)
-        .output()
+        // 超时丢弃输出 future（含 Child）或调用方取消时，由 Tokio 实际终止 ffprobe。
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(remaining, command.output())
         .await
+        .map_err(|_| timeout_error())?
         .map_err(|e| format!("ffprobe 执行失败: {e}"))?;
     if !output.status.success() {
         return Err(format!("ffprobe 非零退出: {}", output.status));

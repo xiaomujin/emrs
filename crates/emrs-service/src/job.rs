@@ -9,6 +9,9 @@ use dashmap::DashMap;
 use serde_json::Value;
 use uuid::Uuid;
 
+/// 完成态内存任务默认保留时长；超过后在下一次提交任务时顺带回收。
+pub const DEFAULT_JOB_TTL: Duration = Duration::from_secs(3600);
+
 /// 任务状态。
 #[derive(Debug, Clone, PartialEq)]
 pub enum JobStatus {
@@ -47,10 +50,20 @@ pub struct JobView {
 }
 
 /// Job 管理器。
-#[derive(Default)]
 pub struct JobManager {
     /// Arc 包装：`DashMap::clone` 是深拷贝，spawn 出去的闭包必须共享同一张表。
     jobs: std::sync::Arc<DashMap<Uuid, JobState>>,
+    /// 完成态任务的保留 TTL；提交新任务时按此低频回收，运行中任务永不回收。
+    retention: Duration,
+}
+
+impl Default for JobManager {
+    fn default() -> Self {
+        Self {
+            jobs: std::sync::Arc::new(DashMap::new()),
+            retention: DEFAULT_JOB_TTL,
+        }
+    }
 }
 
 fn now_str() -> String {
@@ -62,12 +75,24 @@ impl JobManager {
         Self::default()
     }
 
+    /// 指定完成态保留时长构造管理器（测试可传零时长快速验证回收）。
+    pub fn with_retention(retention: Duration) -> Self {
+        Self {
+            jobs: std::sync::Arc::new(DashMap::new()),
+            retention,
+        }
+    }
+
     /// 提交后台任务：立即返回 job id，`f` 内部可返回结果摘要。
+    ///
+    /// 提交是低频管理动作，顺带按保留 TTL 回收已结束任务，避免内存长期累积；
+    /// 运行中任务由 [`JobManager::gc`] 明确保留。
     pub fn spawn<F, Fut>(&self, kind: &str, f: F) -> Uuid
     where
         F: FnOnce(Uuid) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = anyhow::Result<Value>> + Send + 'static,
     {
+        self.gc(self.retention);
         let id = Uuid::new_v4();
         self.jobs.insert(
             id,
@@ -298,5 +323,36 @@ mod tests {
         assert_eq!(mgr.list_by_kind("scan").len(), 1);
         assert_eq!(mgr.list_by_kind("watch").len(), 1);
         assert_eq!(mgr.list_by_kind("other").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn spawn_gc_reclaims_finished_jobs_but_keeps_running() {
+        let mgr = JobManager::with_retention(Duration::ZERO);
+        let running = mgr.spawn("probe", |_| async {
+            std::future::pending::<anyhow::Result<Value>>().await
+        });
+        let finished = mgr.spawn("scrape", |_| async {
+            Ok(serde_json::json!({ "ok": true }))
+        });
+        for _ in 0..100 {
+            if mgr.get(&finished).map(|v| v.status) == Some(JobStatus::Completed) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(mgr.get(&finished).unwrap().status, JobStatus::Completed);
+
+        // 下一次提交先触发 TTL 回收：完成态被清掉，运行中状态保留。
+        let trigger = mgr.spawn("probe", |_| async { Ok(serde_json::json!({})) });
+        assert!(
+            mgr.get(&finished).is_none(),
+            "已结束超过 TTL 的任务应被回收"
+        );
+        assert_eq!(
+            mgr.get(&running).unwrap().status,
+            JobStatus::Running,
+            "运行中的任务不得被回收"
+        );
+        assert!(mgr.get(&trigger).is_some(), "新提交的任务应已登记");
     }
 }

@@ -24,6 +24,7 @@ const MIGRATIONS: &[&str] = &[
     "0005_user_data",
     "0006_system",
     "0007_media_identity",
+    "0008_scan_batch",
 ];
 
 /// 建表总数（20 张业务表 + `_sqlx_migrations` 元数据表）。
@@ -50,18 +51,23 @@ async fn connect_sqlite(tag: &str) -> Db {
     .unwrap()
 }
 
-/// 从内嵌迁移克隆前六版（保留原校验和）构造旧版 SQLx 迁移器，模拟旧库升级入口。
-fn old_sqlite_migrator() -> Migrator {
+/// 从内嵌迁移克隆至指定版本（保留原校验和）构造 SQLx 迁移器，模拟旧库升级入口。
+fn sqlite_migrator_up_to(version: i64) -> Migrator {
     let migrations = Dialect::Sqlite
         .migrator()
         .iter()
-        .filter(|migration| migration.version <= 6)
+        .filter(|migration| migration.version <= version)
         .cloned()
         .collect::<Vec<_>>();
     Migrator {
         migrations: Cow::Owned(migrations),
         ..Migrator::DEFAULT
     }
+}
+
+/// 仅含前六版的旧库迁移器。
+fn old_sqlite_migrator() -> Migrator {
+    sqlite_migrator_up_to(6)
 }
 
 /// 插入一个最小媒体库并返回 id。
@@ -136,6 +142,10 @@ async fn run_acceptance(dsn: &str, dialect: Dialect) {
         .await
         .unwrap();
     sqlx::query("SELECT origin_path, origin_mtime_ns, origin_size FROM media_source WHERE 1 = 0")
+        .fetch_optional(db.pool())
+        .await
+        .unwrap();
+    sqlx::query("SELECT batch_id FROM scan_job WHERE 1 = 0")
         .fetch_optional(db.pool())
         .await
         .unwrap();
@@ -346,8 +356,8 @@ async fn sqlite_upgrade_from_six_preserves_rows_and_scopes_tmdb_to_library() {
     insert_item(&db, "movie", lib_b, None, "Null TMDB Two").await;
 }
 
-/// 无跨库冲突时 down 正常回滚到第 6 版：恢复原全局唯一索引、移除新列、旧数据不丢，
-/// 并可再次升级回 0007。
+/// 无跨库冲突时 0007 down 正常回滚到第 6 版：恢复原全局唯一索引、移除新列、旧数据不丢，
+/// 并可再次升级回第 7 版；本用例只加载至第 7 版，不波及后续迁移。
 #[tokio::test]
 async fn sqlite_down_restores_global_tmdb_uniqueness_and_keeps_rows() {
     let db = connect_sqlite("0007-down-ok").await;
@@ -365,7 +375,7 @@ async fn sqlite_down_restores_global_tmdb_uniqueness_and_keeps_rows() {
     .execute(db.pool())
     .await
     .unwrap();
-    db.migrate().await.unwrap();
+    sqlite_migrator_up_to(7).run(db.pool()).await.unwrap();
 
     Dialect::Sqlite.migrator().undo(db.pool(), 6).await.unwrap();
 
@@ -412,7 +422,7 @@ async fn sqlite_down_restores_global_tmdb_uniqueness_and_keeps_rows() {
     .unwrap();
     assert_eq!(new_indexes, 0, "回滚应移除每库唯一索引");
 
-    db.migrate().await.unwrap();
+    sqlite_migrator_up_to(7).run(db.pool()).await.unwrap();
     assert!(
         sqlx::query("SELECT origin_path FROM media_source WHERE 1 = 0")
             .fetch_optional(db.pool())
@@ -422,8 +432,8 @@ async fn sqlite_down_restores_global_tmdb_uniqueness_and_keeps_rows() {
     );
 }
 
-/// 已存在跨库同 TMDB 时 down 先恢复原全局唯一索引会自然冲突并整体回滚：
-/// 重复行、第 7 版状态与每库唯一索引均保留。
+/// 已存在跨库同 TMDB 时 0007 down 先恢复原全局唯一索引会自然冲突并整体回滚：
+/// 重复行、第 7 版状态与每库唯一索引均保留；本用例只加载至第 7 版。
 #[tokio::test]
 async fn sqlite_down_refuses_cross_library_tmdb_duplicates() {
     let db = connect_sqlite("0007-down-blocked").await;
@@ -431,7 +441,7 @@ async fn sqlite_down_refuses_cross_library_tmdb_duplicates() {
     let lib_a = insert_library(&db, "blocked-lib-a").await;
     let lib_b = insert_library(&db, "blocked-lib-b").await;
     let lib_c = insert_library(&db, "blocked-lib-c").await;
-    db.migrate().await.unwrap();
+    sqlite_migrator_up_to(7).run(db.pool()).await.unwrap();
     let _dup_a = insert_item(&db, "movie", lib_a, Some("dup-7"), "Dup A").await;
     let _dup_b = insert_item(&db, "movie", lib_b, Some("dup-7"), "Dup B").await;
 
@@ -505,4 +515,146 @@ fn media_identity_migrations_embedded_for_all_dialects() {
     assert!(up_sql(Dialect::Mysql).contains("origin_path(191)"));
     assert!(up_sql(Dialect::Sqlite).contains("origin_mtime_ns INTEGER"));
     assert!(up_sql(Dialect::Postgres).contains("origin_mtime_ns BIGINT"));
+}
+
+/// 0008 在第 7 版已有任务行上升级：旧行保留且 batch_id 为 NULL，同批次可关联多行，
+/// 重复迁移幂等；回滚到第 7 版移除列与索引但保留行，并可再次升级。
+#[tokio::test]
+async fn sqlite_scan_batch_preserves_rows_and_rolls_back() {
+    let db = connect_sqlite("0008-scan-batch").await;
+    sqlite_migrator_up_to(7).run(db.pool()).await.unwrap();
+    let library_id = insert_library(&db, "batch-lib").await;
+    sqlx::query("INSERT INTO scan_job (library_id, status) VALUES (?, 'done')")
+        .bind(library_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let old_id: i64 = sqlx::query_scalar("SELECT id FROM scan_job")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query("SELECT batch_id FROM scan_job WHERE 1 = 0")
+            .fetch_optional(db.pool())
+            .await
+            .is_err()
+    );
+
+    db.migrate().await.unwrap();
+    db.migrate().await.unwrap();
+    let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(version, 8);
+    let old_row: (i64, String, Option<String>) =
+        sqlx::query_as("SELECT library_id, status, batch_id FROM scan_job WHERE id = ?")
+            .bind(old_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(old_row, (library_id, "done".to_string(), None));
+
+    let batch = "12345678-1234-4234-8234-123456789abc";
+    sqlx::query("UPDATE scan_job SET batch_id = ? WHERE id = ?")
+        .bind(batch)
+        .bind(old_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO scan_job (library_id, batch_id) VALUES (?, ?)")
+        .bind(library_id)
+        .bind(batch)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let batches: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT batch_id FROM scan_job ORDER BY id")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        batches,
+        vec![Some(batch.to_string()), Some(batch.to_string())],
+        "普通批次索引应允许多条任务关联同一批次"
+    );
+    let indexes: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' \
+         AND tbl_name = 'scan_job' AND name = 'idx_scan_job_batch_id'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(indexes, 1);
+
+    Dialect::Sqlite.migrator().undo(db.pool(), 7).await.unwrap();
+    let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(version, 7, "第 8 版迁移应已回滚");
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scan_job")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(rows, 2, "回滚不得删除既有扫描任务行");
+    assert!(
+        sqlx::query("SELECT batch_id FROM scan_job WHERE 1 = 0")
+            .fetch_optional(db.pool())
+            .await
+            .is_err(),
+        "回滚应移除 batch_id 列"
+    );
+    let indexes: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' \
+         AND tbl_name = 'scan_job' AND name = 'idx_scan_job_batch_id'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(indexes, 0, "回滚应移除批次索引");
+
+    db.migrate().await.unwrap();
+    let old_batch: Option<String> =
+        sqlx::query_scalar("SELECT batch_id FROM scan_job WHERE id = ?")
+            .bind(old_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(old_batch, None, "再次升级旧行批次仍为 NULL");
+}
+
+/// 三方言均已内嵌 0008：batch_id 为可空 36 字符列，建普通索引，down 移除两者。
+#[test]
+fn scan_batch_migrations_embedded_for_all_dialects() {
+    for dialect in [Dialect::Sqlite, Dialect::Mysql, Dialect::Postgres] {
+        let migrator = dialect.migrator();
+        let up = migrator
+            .iter()
+            .find(|m| m.version == 8 && m.migration_type == MigrationType::ReversibleUp)
+            .unwrap_or_else(|| panic!("{dialect:?} 缺少 0008 up 迁移"));
+        let down = migrator
+            .iter()
+            .find(|m| m.version == 8 && m.migration_type == MigrationType::ReversibleDown)
+            .unwrap_or_else(|| panic!("{dialect:?} 缺少 0008 down 迁移"));
+        assert!(up.sql.contains("ALTER TABLE scan_job ADD COLUMN batch_id"));
+        assert!(
+            up.sql
+                .contains("CREATE INDEX idx_scan_job_batch_id ON scan_job (batch_id)")
+        );
+        assert!(down.sql.contains("DROP INDEX"));
+        assert!(down.sql.contains("DROP COLUMN batch_id"));
+    }
+    let up_sql = |dialect: Dialect| {
+        dialect
+            .migrator()
+            .iter()
+            .find(|m| m.version == 8 && m.migration_type == MigrationType::ReversibleUp)
+            .unwrap()
+            .sql
+            .to_string()
+    };
+    assert!(up_sql(Dialect::Sqlite).contains("batch_id TEXT"));
+    assert!(up_sql(Dialect::Mysql).contains("batch_id CHAR(36) NULL"));
+    assert!(up_sql(Dialect::Postgres).contains("batch_id CHAR(36)"));
 }

@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use emrs_infra::scanner::normalize_canonical_path;
 use emrs_infra::stores::library_store;
+use emrs_infra::stores::scrape_store;
 
 use crate::state::AppState;
 
@@ -605,70 +606,35 @@ pub(super) struct ManualIdentifyInput {
 
 /// POST /admin/library/items/{id}/identify：手动指定 tmdb_id（对齐设计方案 §手动指定）。
 ///
-/// 写入 `scrape_status='pending'`（attempts 归零）并唤醒 Scrape 阶段按 ID 快路径重刮。
-/// 仅 movie/series 可手动识别——季/集由父级派生，不接受直接指定。
+/// 仅接受正数 TMDB ID（非法返回 400 且不触碰任何数据）；清旧元数据与写入
+/// `scrape_status='pending'`（attempts 归零）由 [`scrape_store::manual_identify`]
+/// 在同一事务内提交，失败回滚并返回 500，只有提交成功后才唤醒 Scrape 阶段。
+/// 仅 movie/series 可手动识别——季/集由父级派生，不接受直接指定（404）。
 pub(super) async fn manual_identify_item(
     State(st): State<AppState>,
     Path(id): Path<i64>,
     axum::extract::Json(body): axum::extract::Json<ManualIdentifyInput>,
 ) -> Response {
-    let now = crate::emby::format_time_now();
-    // 仅顶层类型可手动识别（子级随父级派生）
-    let affected = sqlx::query(
-        "UPDATE item SET tmdb_id = ?, imdb_id = NULL, tvdb_id = NULL, \
-         scrape_status = 'pending', scrape_attempts = 0, updated_at = ? \
-         WHERE id = ? AND type IN ('movie', 'series')",
-    )
-    .bind(&body.tmdb_id)
-    .bind(&now)
-    .bind(id)
-    .execute(st.db.pool())
-    .await;
-
-    match affected {
-        Ok(r) if r.rows_affected() > 0 => {}
-        Ok(_) => return StatusCode::NOT_FOUND.into_response(),
+    let Some(tmdb_id) = scrape_store::parse_positive_tmdb_id(&body.tmdb_id) else {
+        return (StatusCode::BAD_REQUEST, "tmdb_id 必须为正数 TMDB ID").into_response();
+    };
+    match scrape_store::manual_identify(&st.db, id, tmdb_id, body.clear_metadata.unwrap_or(true))
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return StatusCode::NOT_FOUND.into_response(),
         Err(e) => {
-            tracing::error!(error = %e, "manual_identify_item failed");
+            tracing::error!(error = %e, item_id = id, "manual_identify_item failed");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     }
 
-    if body.clear_metadata.unwrap_or(true) {
-        // 派生关联表物理删除
-        let _ = sqlx::query("DELETE FROM item_genre WHERE item_id = ?")
-            .bind(id)
-            .execute(st.db.pool())
-            .await;
-        let _ = sqlx::query("DELETE FROM item_people WHERE item_id = ?")
-            .bind(id)
-            .execute(st.db.pool())
-            .await;
-        let _ = sqlx::query("DELETE FROM item_studio WHERE item_id = ?")
-            .bind(id)
-            .execute(st.db.pool())
-            .await;
-        let _ = sqlx::query("DELETE FROM item_tag WHERE item_id = ?")
-            .bind(id)
-            .execute(st.db.pool())
-            .await;
-        let _ = sqlx::query("DELETE FROM item_image WHERE parent_type = 'item' AND parent_id = ?")
-            .bind(id)
-            .execute(st.db.pool())
-            .await;
-        let _ = sqlx::query(
-            "UPDATE item SET description = NULL, tagline = NULL, end_date = NULL, \
-             runtime = NULL, community_rating = NULL, official_rating = NULL, \
-             updated_at = ? WHERE id = ?",
-        )
-        .bind(&now)
-        .bind(id)
-        .execute(st.db.pool())
-        .await;
-    }
-
-    // 唤醒 Scrape 阶段立即消费（按 TMDB ID 快路径）
+    // 仅事务提交成功后唤醒 Scrape 阶段立即消费（按 TMDB ID 快路径）
     st.pipeline.notify_scrape();
-    axum::Json(json!({ "id": id, "tmdb_id": body.tmdb_id, "scrape_status": "pending" }))
-        .into_response()
+    axum::Json(json!({
+        "id": id,
+        "tmdb_id": tmdb_id.to_string(),
+        "scrape_status": "pending",
+    }))
+    .into_response()
 }

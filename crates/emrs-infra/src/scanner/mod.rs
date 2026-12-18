@@ -13,8 +13,10 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
+use emrs_core::playback::local_file_path;
 use tracing::info;
 
 use crate::db::Db;
@@ -26,7 +28,9 @@ use crate::probe;
 use crate::stores::StreamInfo;
 use crate::stores::image_store;
 use crate::stores::insert;
+use crate::stores::media_store;
 use crate::stores::scan_source_store;
+use crate::stores::scrape_store;
 use crate::strm::parse_strm;
 mod scrape;
 
@@ -53,6 +57,8 @@ pub struct ScrapeStats {
     pub none: usize,
     /// 失败（TMDB 请求异常：重试中或达上限转 failed）。
     pub failed: usize,
+    /// 刮削期间条目被重新指定/改写，过期结果已丢弃（不写状态、不计重试）。
+    pub superseded: usize,
 }
 
 /// 单条刮削结果。
@@ -62,6 +68,8 @@ pub enum ScrapeOutcome {
     Skipped,
     NotFound,
     Failed,
+    /// 刮削期间条目已被重新指定/改写，带守卫的落库被拒绝，旧结果已丢弃。
+    Superseded,
 }
 
 /// 媒体文件元数据（本地直扫时填充；STRM 走默认空值）。
@@ -76,14 +84,19 @@ pub struct MediaMeta {
     pub chapters: Vec<serde_json::Value>,
 }
 
-/// 将媒体元数据序列化为 `metadata` JSON（含 ffprobe 流信息）。
-fn meta_metadata_json(meta: &MediaMeta) -> String {
-    serde_json::to_string(&meta.streams).unwrap_or_else(|_| "[]".to_string())
-}
-
-/// 将章节序列化为 `chapters` JSON（Emby `ChapterInfo` 数组）。
-fn meta_chapters_json(meta: &MediaMeta) -> String {
-    serde_json::to_string(&meta.chapters).unwrap_or_else(|_| "[]".to_string())
+/// 一次统一媒体探测的可观察结果，供自动、手动与播放回填分别计数或记日志。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    /// 探测成功且条件 UPDATE 写入了新结果。
+    Updated,
+    /// 探测成功但现有结果无需改写（或历史结果更完整）。
+    Unchanged,
+    /// 快照已过期或源不再是待探测状态，旧结果被拒绝。
+    Superseded,
+    /// ffprobe 执行/解析失败（无历史结果时已记为 failed）。
+    Failed,
+    /// 本地目标缺失/不是常规文件（无历史结果时已记为 failed）。
+    Missing,
 }
 
 /// 目录扫描器。
@@ -102,6 +115,8 @@ pub struct Scanner {
     yield_ms: u64,
     /// 本次 scan 已处理文件计数（scan_path 进入时清零，写锁外无并发）。
     file_counter: std::sync::atomic::AtomicUsize,
+    /// 复用的 TMDB 客户端：首次刮削时按 key/出网/限速构造一次，同一批条目共享连接池。
+    tmdb: std::sync::OnceLock<crate::tmdb::TmdbScraper>,
 }
 
 /// 全局扫描互斥：scan job 与 watch 触发的扫描可能并发，
@@ -136,6 +151,7 @@ impl Scanner {
             yield_every_files: 0,
             yield_ms: 0,
             file_counter: std::sync::atomic::AtomicUsize::new(0),
+            tmdb: std::sync::OnceLock::new(),
         }
     }
 
@@ -154,6 +170,12 @@ impl Scanner {
             requests_per_second: self.tmdb_rate_limit_per_sec,
             ..Default::default()
         }
+    }
+
+    /// 取本 Scanner 复用的 TMDB 刮削客户端；首次调用时按 [`Self::tmdb_config`] 构造。
+    pub(super) fn tmdb_scraper(&self) -> &crate::tmdb::TmdbScraper {
+        self.tmdb
+            .get_or_init(|| crate::tmdb::TmdbScraper::new(self.tmdb_config()))
     }
 
     /// 扫描指定路径，创建/更新库记录并扫描媒体文件。
@@ -185,30 +207,126 @@ impl Scanner {
         Ok(stats)
     }
 
-    /// 探测单个 media_source（调 ffprobe 写 `media_source.metadata` JSON）。
-    /// 返回探测是否成功（成功含"ffprobe 正常执行但未解析出流"的空结果；
-    /// 时长 `probe_duration` 是独立头部解析，不参与成败判定）。
+    /// 探测一条仍处于 pending 的自动队列源；开始时已不是 pending 则不再启动探测。
     ///
-    /// 时长回填顺序：原生头部解析（MP4 moov / MKV Duration，精确且零子进程开销）
-    /// → ffprobe `format.duration`（fragmented MP4、TS/AVI/WMV 等容器头部解析
-    /// 拿不到时的兜底）。
-    pub async fn probe_media_source(&self, media_source_id: i64, file_path: &str) -> bool {
-        let path = std::path::PathBuf::from(file_path);
+    /// # Errors
+    ///
+    /// 快照读取或条件写入失败时返回错误。
+    pub async fn probe_pending_media_source(
+        &self,
+        media_source_id: i64,
+        timeout: Duration,
+    ) -> Result<ProbeOutcome> {
+        self.probe_media_source_mode(
+            media_source_id,
+            timeout,
+            true,
+            media_store::ProbeMode::FillMissing,
+        )
+        .await
+    }
 
-        let native_second = probe::probe_duration(&path).await;
-        let container = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .and_then(|e| probe::container_for(e))
-            .map(|s| s.to_string());
-        // 带失败原因的全量探测（流 + 章节），用于区分 'ok' / 'failed'
-        let probed = probe::probe_media_checked(&path).await;
+    /// 后台手动回填/播放回填入口：使用只补缺失策略，在传真实超时内探测并条件落库。
+    ///
+    /// # Errors
+    ///
+    /// 快照读取或条件写入失败时返回错误；ffprobe 失败以 [`ProbeOutcome::Failed`] 返回。
+    pub async fn probe_media_source_with_timeout(
+        &self,
+        media_source_id: i64,
+        timeout: Duration,
+    ) -> Result<ProbeOutcome> {
+        self.probe_media_source_mode(
+            media_source_id,
+            timeout,
+            false,
+            media_store::ProbeMode::FillMissing,
+        )
+        .await
+    }
 
-        // 更新 media_source 元数据（内嵌流只存 metadata JSON，不再写 external_subtitle）
-        let (media, probe_ok, reason) = match probed {
-            Ok(m) => (m, true, None),
-            Err(reason) => (crate::probe::ProbeMedia::default(), false, Some(reason)),
+    /// 手动 force 入口：成功且非空的新值可刷新已有字段，失败/空值仍保留历史。
+    ///
+    /// # Errors
+    ///
+    /// 快照读取或条件写入失败时返回错误；ffprobe 失败以 [`ProbeOutcome::Failed`] 返回。
+    pub async fn probe_media_source_force(
+        &self,
+        media_source_id: i64,
+        timeout: Duration,
+    ) -> Result<ProbeOutcome> {
+        self.probe_media_source_mode(
+            media_source_id,
+            timeout,
+            false,
+            media_store::ProbeMode::Force,
+        )
+        .await
+    }
+
+    /// 统一探测流程：I/O 前读目标与 origin 指纹快照，I/O 后仅按该版本条件落库。
+    ///
+    /// 本地 file 源先做原生头部时长解析，ffprobe 缺失时由 `format.duration` 兜底；
+    /// 远端直链不读本地文件，直接探测 URL。落库全部交由 media_store，换源或并发
+    /// 新结果使快照失效时不会写入旧结果；待探测失败会终结 pending，避免无限重试。
+    ///
+    /// # Errors
+    ///
+    /// 快照读取、失败状态落库或成功结果写入返回数据库错误。
+    async fn probe_media_source_mode(
+        &self,
+        media_source_id: i64,
+        timeout: Duration,
+        pending_only: bool,
+        mode: media_store::ProbeMode,
+    ) -> Result<ProbeOutcome> {
+        let Some(snapshot) = media_store::get_probe_snapshot(&self.db, media_source_id).await?
+        else {
+            return Ok(ProbeOutcome::Superseded);
         };
+        if pending_only && snapshot.status != "pending" {
+            return Ok(ProbeOutcome::Superseded);
+        }
+
+        let Some(raw_target) = snapshot
+            .path
+            .as_deref()
+            .or(snapshot.remote_path.as_deref())
+            .filter(|value| !value.is_empty())
+        else {
+            self.save_failed_probe(&snapshot, "媒体源缺少探测目标", mode)
+                .await?;
+            return Ok(ProbeOutcome::Failed);
+        };
+        let is_local = snapshot.protocol == "file";
+        let target = if is_local {
+            PathBuf::from(local_file_path(raw_target).as_ref())
+        } else {
+            PathBuf::from(raw_target)
+        };
+
+        let native_second = if is_local {
+            match tokio::fs::metadata(&target).await {
+                Ok(meta) if meta.is_file() => probe::probe_duration(&target).await,
+                _ => {
+                    self.save_failed_probe(&snapshot, "本地目标缺失或不是常规文件", mode)
+                        .await?;
+                    return Ok(ProbeOutcome::Missing);
+                }
+            }
+        } else {
+            None
+        };
+        let container = target
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .and_then(probe::container_for)
+            .map(str::to_string);
+        let (media, probe_ok, reason) =
+            match probe::probe_media_checked_with_timeout(&target, timeout).await {
+                Ok(media) => (media, true, None),
+                Err(reason) => (probe::ProbeMedia::default(), false, Some(reason)),
+            };
         let file_second = native_second.or(media.format_duration);
         tracing::debug!(
             media_source_id,
@@ -217,41 +335,57 @@ impl Scanner {
             ffprobe_second = media.format_duration,
             "时长回填"
         );
-        let meta = MediaMeta {
+        let streams_json = (probe_ok && !media.streams.is_empty())
+            .then(|| serde_json::to_string(&media.streams).unwrap_or_else(|_| "[]".to_string()));
+        let chapters_json = (probe_ok && !media.chapters.is_empty())
+            .then(|| serde_json::to_string(&media.chapters).unwrap_or_else(|_| "[]".to_string()));
+        let write = media_store::ProbeWrite {
+            success: probe_ok,
+            metadata: streams_json,
+            chapters: chapters_json,
+            file_duration: file_second,
             file_size: media.format_size,
-            file_second,
-            container: container.clone(),
-            streams: media.streams,
-            chapters: media.chapters,
+            container,
         };
-        let metadata_json = meta_metadata_json(&meta);
-        let chapters_json = meta_chapters_json(&meta);
-        let now = emrs_core::emby::format_time_now();
-        // 探测成功 → 'ok'（可继续被删除检测覆盖）；失败 → 'failed' 终态
-        // （播放链路不读 status，failed 行照常 DirectPlay；重扫或 admin force 可复位）。
-        let status = if probe_ok { "ok" } else { "failed" };
+        let saved = media_store::save_probe_result(&self.db, &snapshot, &write, mode).await?;
         tracing::info!(
             media_source_id,
-            status,
+            probe_ok,
+            outcome = ?saved,
             reason = reason.as_deref().unwrap_or(""),
             "probe 完成"
         );
-        let _ = sqlx::query(
-            "UPDATE media_source SET status = ?, container = COALESCE(?, container), \
-             file_size = COALESCE(?, file_size), file_duration = COALESCE(?, file_duration), \
-             metadata = ?, chapters = ?, updated_at = ? WHERE id = ?",
+        Ok(if !probe_ok {
+            ProbeOutcome::Failed
+        } else {
+            match saved {
+                media_store::ProbeWriteOutcome::Updated => ProbeOutcome::Updated,
+                media_store::ProbeWriteOutcome::Unchanged => ProbeOutcome::Unchanged,
+                media_store::ProbeWriteOutcome::Superseded => ProbeOutcome::Superseded,
+            }
+        })
+    }
+
+    /// 把无法开始的探测按模式落库（pending 终结、无历史则 failed），并传播写入错误。
+    ///
+    /// # Errors
+    ///
+    /// 条件写入失败时返回错误。
+    async fn save_failed_probe(
+        &self,
+        snapshot: &media_store::ProbeSourceSnapshot,
+        reason: &str,
+        mode: media_store::ProbeMode,
+    ) -> Result<()> {
+        tracing::warn!(media_source_id = snapshot.id, reason, "probe 无法开始");
+        media_store::save_probe_result(
+            &self.db,
+            snapshot,
+            &media_store::ProbeWrite::default(),
+            mode,
         )
-        .bind(status)
-        .bind(container.as_deref())
-        .bind(meta.file_size)
-        .bind(meta.file_second)
-        .bind(&metadata_json)
-        .bind(&chapters_json)
-        .bind(&now)
-        .bind(media_source_id)
-        .execute(self.db.pool())
-        .await;
-        probe_ok
+        .await?;
+        Ok(())
     }
 
     /// 递归扫描目录。
@@ -700,7 +834,7 @@ impl Scanner {
         // series 的 pending 状态时按季集派生回填；NFO tmdb_id 已写入，走按 ID 快路径。
 
         // 2. 创建/获取 Season item
-        let season_item_id = self
+        let (season_item_id, _) = self
             .upsert_item(
                 library_id,
                 "season",
@@ -708,30 +842,29 @@ impl Scanner {
                 &format!("Season {season_number}"),
                 Some(season_number),
                 None,
+                false,
             )
             .await?;
 
         // 3. 创建/获取 Episode item
         //    先尝试虚拟条目实体化：若 TMDB 刮削已创建 is_virtual=1 的占位集，
         //    本地文件命中后直接实体化（is_virtual=0），避免重复建条目。
-        let episode_title = nfo
+        //    仅明确存在同 stem 本地 NFO 标题时才允许覆盖虚拟行已有 TMDB 标题。
+        let nfo_title = nfo
             .as_ref()
             .and_then(|n| n.title.as_deref())
-            .unwrap_or(title)
-            .to_string();
-        let episode_item_id = if self
-            .materialize_virtual_episode(season_item_id, episode_number, &episode_title)
+            .filter(|t| !t.is_empty());
+        let episode_title = nfo_title.unwrap_or(title).to_string();
+        let (episode_item_id, created) = if let Some(virtual_id) =
+            scrape_store::materialize_virtual_episode(
+                &self.db,
+                season_item_id,
+                episode_number,
+                nfo_title,
+            )
             .await?
         {
-            sqlx::query_scalar::<_, i64>(
-                "SELECT id FROM item WHERE parent_id = ? AND type = 'episode' \
-                 AND episode_number = ? AND is_virtual = 0 \
-                 ORDER BY id DESC LIMIT 1",
-            )
-            .bind(season_item_id)
-            .bind(episode_number)
-            .fetch_one(self.db.pool())
-            .await?
+            (virtual_id, false)
         } else {
             self.upsert_item(
                 library_id,
@@ -740,27 +873,48 @@ impl Scanner {
                 &episode_title,
                 Some(season_number),
                 Some(episode_number),
+                nfo_title.is_some(),
             )
             .await?
         };
+
+        // 新出现的真实集：给已刮削剧集排一次必要刷新（只把剧集置回 pending，保留既有
+        // 子项状态与元数据，避免每次重扫/全量重刮）；虚拟集实体化不需要刷新。
+        if created
+            && let Err(e) = scrape_store::request_series_refresh(&self.db, series_item_id).await
+        {
+            tracing::warn!(
+                series_id = series_item_id,
+                error = %e,
+                "新增真实集触发剧集刷新失败"
+            );
+        }
 
         // 合并集（E03-E04）：为 episode+1..=episode_end 创建虚拟占位集
         if pn.episode_end > pn.episode {
             let now_v = emrs_core::emby::format_time_now();
             for ep_num in (pn.episode + 1)..=pn.episode_end {
-                let _ = sqlx::query(
-                    "INSERT INTO item (type, parent_id, scrape_status, title, \
-                     season_number, episode_number, is_virtual, created_at, updated_at) \
-                     VALUES ('episode', ?, 'scraped', ?, ?, ?, 1, ?, ?)",
-                )
-                .bind(season_item_id)
-                .bind(&episode_title)
-                .bind(season_number)
-                .bind(ep_num)
-                .bind(&now_v)
-                .bind(&now_v)
-                .execute(self.db.pool())
-                .await;
+                let placeholder = scrape_store::VirtualEpisode {
+                    library_id,
+                    season_item_id,
+                    season_number,
+                    episode_number: ep_num,
+                    title: &episode_title,
+                    date_air: None,
+                    description: None,
+                    runtime_secs: None,
+                    community_rating: None,
+                    now: &now_v,
+                };
+                if let Err(e) = scrape_store::insert_virtual_episode(&self.db, &placeholder).await {
+                    tracing::warn!(
+                        series_name,
+                        season_number,
+                        episode_number = ep_num,
+                        error = %e,
+                        "合并集虚拟占位写入失败"
+                    );
+                }
             }
         }
 
@@ -864,6 +1018,9 @@ impl Scanner {
     /// - series: (library_id, title)
     /// - season: (parent_id, season_number)
     /// - episode: (parent_id, episode_number)
+    ///
+    /// 返回 `(id, 是否本次新建)`。已有集仅在 `refresh_title`（存在明确本地 NFO 标题）
+    /// 时才更新标题，避免无 NFO 重扫覆盖已刮削标题；其它类型标题保持不动。
     #[allow(clippy::too_many_arguments)]
     async fn upsert_item(
         &self,
@@ -873,7 +1030,8 @@ impl Scanner {
         title: &str,
         season_number: Option<i64>,
         episode_number: Option<i64>,
-    ) -> Result<i64> {
+        refresh_title: bool,
+    ) -> Result<(i64, bool)> {
         let now = emrs_core::emby::format_time_now();
 
         // 查询已有行（按 type 区分唯一键）
@@ -911,8 +1069,8 @@ impl Scanner {
             };
 
         if let Some(id) = existing {
-            // 更新标题（season/episode 标题可能变化）
-            if item_type == "episode" {
+            // 仅明确本地 NFO 提供标题时才更新已有集标题。
+            if item_type == "episode" && refresh_title {
                 sqlx::query("UPDATE item SET title = ?, updated_at = ? WHERE id = ?")
                     .bind(title)
                     .bind(&now)
@@ -920,7 +1078,7 @@ impl Scanner {
                     .execute(self.db.pool())
                     .await?;
             }
-            Ok(id)
+            Ok((id, false))
         } else {
             let id = insert::insert_returning_id(
                 self.db.pool(),
@@ -944,7 +1102,7 @@ impl Scanner {
             )
             .await
             .context("插入 item 失败")?;
-            Ok(id)
+            Ok((id, true))
         }
     }
 

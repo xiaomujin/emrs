@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::MediaSourceRow;
-use crate::db::Db;
+use crate::db::{Db, Dialect};
 
 /// 单个媒体流信息（存入 `media_source.metadata`，输出到 Emby `MediaStreams`）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -162,36 +162,320 @@ pub async fn list_media_sources(db: &Db, item_id: i64) -> Result<Vec<MediaSource
 }
 
 // ---------------------------------------------------------------------------
-// 导入流水线 Probe 队列消费的 media_source 读写。
-// SQL 自 pipeline.rs / stages/probe.rs 内联语句原样收归（service 不直写 SQL）。
+// 媒体探测：待探测队列、写入前快照与带条件的结果落库。
 // ---------------------------------------------------------------------------
 
-/// 待探测本地源的路径行（id + 本地/远端路径）。
+/// 探测前读取的媒体源快照，用于隔离长时 I/O 期间发生的重扫、换源或并发写入。
 #[derive(Debug, Clone, sqlx::FromRow)]
-pub struct SourcePathRow {
+pub struct ProbeSourceSnapshot {
     pub id: i64,
+    pub item_id: i64,
+    pub uuid: String,
+    pub status: String,
+    pub protocol: String,
     pub path: Option<String>,
     pub remote_path: Option<String>,
+    pub origin_path: Option<String>,
+    pub origin_mtime_ns: Option<i64>,
+    pub origin_size: Option<i64>,
+    pub metadata: Option<String>,
+    pub chapters: Option<String>,
+    pub file_size: Option<i64>,
+    pub file_duration: Option<i64>,
+    pub container: Option<String>,
+    pub updated_at: String,
 }
 
-/// 待探测的本地源队列（`status='pending' AND protocol='file'`，最多 `batch` 条）。
-/// 查询失败按空队列处理（与迁移前 stages 内联 SQL 的 `unwrap_or_default()` 一致）。
-pub async fn list_pending_file_sources(db: &Db, batch: i64) -> Vec<SourcePathRow> {
-    sqlx::query_as::<_, SourcePathRow>(
-        "SELECT id, path, remote_path FROM media_source \
-         WHERE status = 'pending' AND protocol = 'file' LIMIT ?",
-    )
-    .bind(batch)
-    .fetch_all(db.pool())
-    .await
-    .unwrap_or_default()
+/// 固定构造或真实探测得到的写入载荷；失败/空值不会抹掉已有的有效历史信息。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProbeWrite {
+    /// ffprobe 是否正常成功；失败时只可补入缺失的原生时长并结束 pending。
+    pub success: bool,
+    /// 非空流列表的 JSON；空或非法值不覆盖旧流。
+    pub metadata: Option<String>,
+    /// 非空章节列表的 JSON；空或非法值不覆盖旧章节。
+    pub chapters: Option<String>,
+    /// 成功时的有效时长；失败时仅作为原生头部时长补入旧值为空的源。
+    pub file_duration: Option<i64>,
+    pub file_size: Option<i64>,
+    pub container: Option<String>,
 }
 
-/// file 协议源缺 path 的脏数据：直接置 `failed`（避免滞留 pending）。
-pub async fn mark_source_failed(db: &Db, source_id: i64) {
-    let _ = sqlx::query("UPDATE media_source SET status = 'failed', updated_at = ? WHERE id = ?")
-        .bind(emrs_core::emby::format_time_now())
+/// 探测写入策略：后台/回填只补缺失；手动 force 可用非空新值刷新对应旧值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeMode {
+    /// 自动队列与播放回填：只补缺失字段，不覆盖已有有效结果。
+    FillMissing,
+    /// 手动强制探测：成功后可用非空新值覆盖对应旧值；失败/空值仍保留历史。
+    Force,
+}
+
+/// 条件落库结果：写入、无需改写（历史结果更好或相同），或快照已过期。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeWriteOutcome {
+    Updated,
+    Unchanged,
+    Superseded,
+}
+
+/// 读取探测前的身份、目标、来源指纹及当前结果版本。
+///
+/// # Errors
+///
+/// 数据库读取失败时返回错误。
+pub async fn get_probe_snapshot(db: &Db, source_id: i64) -> Result<Option<ProbeSourceSnapshot>> {
+    let marker = probe_param(db, 1);
+    let sql = format!(
+        "SELECT id, item_id, uuid, status, protocol, path, remote_path, origin_path, \
+         origin_mtime_ns, origin_size, metadata, chapters, file_size, file_duration, container, \
+         updated_at FROM media_source WHERE id = {marker}"
+    );
+    sqlx::query_as::<_, ProbeSourceSnapshot>(&sql)
         .bind(source_id)
+        .fetch_optional(db.pool())
+        .await
+        .context("读取探测源快照失败")
+}
+
+/// 以快照作乐观并发条件写入探测结果。
+///
+/// [`ProbeMode::FillMissing`] 只补缺失字段；[`ProbeMode::Force`] 成功且新值非空时刷新
+/// 对应旧字段。两种模式遇到失败或空值都保留有效历史；失败可单独补入正的原生时长。
+/// 失败的 pending 源必落 `failed` 终态，避免带旧结果的行永久重试。
+/// WHERE 同时核对 id/uuid/item_id、状态、协议、互斥目标、origin 指纹和 updated_at；
+/// 任一字段变化即拒绝旧结果。全部更新在单条 SQL 中完成，不在事务中等待网络。
+///
+/// # Errors
+///
+/// UPDATE 执行失败时返回错误，不吞写入错误。
+pub async fn save_probe_result(
+    db: &Db,
+    snapshot: &ProbeSourceSnapshot,
+    write: &ProbeWrite,
+    mode: ProbeMode,
+) -> Result<ProbeWriteOutcome> {
+    let mut next = snapshot.clone();
+    if write.success {
+        let force = mode == ProbeMode::Force;
+        if has_nonempty_json_array(write.metadata.as_deref())
+            && (force || !has_nonempty_json_array(next.metadata.as_deref()))
+        {
+            next.metadata.clone_from(&write.metadata);
+        }
+        if has_nonempty_json_array(write.chapters.as_deref())
+            && (force || !has_nonempty_json_array(next.chapters.as_deref()))
+        {
+            next.chapters.clone_from(&write.chapters);
+        }
+        if let Some(duration) = write.file_duration.filter(|v| *v > 0)
+            && (force || !next.file_duration.is_some_and(|v| v > 0))
+        {
+            next.file_duration = Some(duration);
+        }
+        if let Some(size) = write.file_size.filter(|v| *v > 0)
+            && (force || !next.file_size.is_some_and(|v| v > 0))
+        {
+            next.file_size = Some(size);
+        }
+        if let Some(container) = write.container.as_deref().filter(|v| !v.is_empty())
+            && (force || !next.container.as_deref().is_some_and(|v| !v.is_empty()))
+        {
+            next.container = Some(container.to_string());
+        }
+        next.status = "ok".to_string();
+    } else {
+        if !next.file_duration.is_some_and(|v| v > 0)
+            && let Some(duration) = write.file_duration.filter(|v| *v > 0)
+        {
+            next.file_duration = Some(duration);
+        }
+        if snapshot.status == "pending" || !has_usable_history(snapshot) {
+            next.status = "failed".to_string();
+        }
+    }
+
+    if next.status == snapshot.status
+        && next.container == snapshot.container
+        && next.file_size == snapshot.file_size
+        && next.file_duration == snapshot.file_duration
+        && next.metadata == snapshot.metadata
+        && next.chapters == snapshot.chapters
+    {
+        let current = get_probe_snapshot(db, snapshot.id).await?;
+        return Ok(
+            if current
+                .as_ref()
+                .is_some_and(|cur| probe_snapshot_matches(cur, snapshot))
+            {
+                ProbeWriteOutcome::Unchanged
+            } else {
+                ProbeWriteOutcome::Superseded
+            },
+        );
+    }
+
+    let sql = format!(
+        "UPDATE media_source SET status = {}, container = {}, file_size = {}, file_duration = {}, \
+         metadata = {}, chapters = {}, updated_at = {} \
+         WHERE id = {} AND uuid = {} AND item_id = {} AND status = {} AND protocol = {} \
+           AND {} AND {} AND {} AND {} AND {} AND updated_at = {}",
+        probe_param(db, 1),
+        probe_param(db, 2),
+        probe_param(db, 3),
+        probe_param(db, 4),
+        probe_json_param(db, 5),
+        probe_json_param(db, 6),
+        probe_param(db, 7),
+        probe_param(db, 8),
+        probe_param(db, 9),
+        probe_param(db, 10),
+        probe_param(db, 11),
+        probe_param(db, 12),
+        probe_nullable_eq(db, "path", 13),
+        probe_nullable_eq(db, "remote_path", 14),
+        probe_nullable_eq(db, "origin_path", 15),
+        probe_nullable_eq(db, "origin_mtime_ns", 16),
+        probe_nullable_eq(db, "origin_size", 17),
+        probe_param(db, 18),
+    );
+    let now = emrs_core::emby::format_time_now();
+    let changed = sqlx::query(&sql)
+        .bind(&next.status)
+        .bind(next.container.as_deref())
+        .bind(next.file_size)
+        .bind(next.file_duration)
+        .bind(next.metadata.as_deref())
+        .bind(next.chapters.as_deref())
+        .bind(&now)
+        .bind(snapshot.id)
+        .bind(&snapshot.uuid)
+        .bind(snapshot.item_id)
+        .bind(&snapshot.status)
+        .bind(&snapshot.protocol)
+        .bind(snapshot.path.as_deref())
+        .bind(snapshot.remote_path.as_deref())
+        .bind(snapshot.origin_path.as_deref())
+        .bind(snapshot.origin_mtime_ns)
+        .bind(snapshot.origin_size)
+        .bind(&snapshot.updated_at)
         .execute(db.pool())
-        .await;
+        .await
+        .with_context(|| format!("保存媒体源 {} 的探测结果失败", snapshot.id))?;
+    Ok(if changed.rows_affected() == 1 {
+        ProbeWriteOutcome::Updated
+    } else {
+        ProbeWriteOutcome::Superseded
+    })
+}
+
+/// 手动探测候选源 id：默认只取缺流信息/时长的本地源，force 取全部本地源。
+///
+/// # Errors
+///
+/// 数据库查询失败时返回错误。
+pub async fn list_probe_source_ids(db: &Db, force: bool) -> Result<Vec<i64>> {
+    let sql = if force {
+        "SELECT id FROM media_source WHERE protocol = 'file' ORDER BY id".to_string()
+    } else {
+        let missing = match db.dialect() {
+            Dialect::Sqlite => {
+                "metadata IS NULL OR TRIM(metadata) = '' OR TRIM(metadata) = '[]' \
+                 OR TRIM(metadata) = 'null'"
+            }
+            Dialect::Postgres => {
+                "metadata IS NULL OR metadata = '[]'::jsonb OR metadata = 'null'::jsonb"
+            }
+            Dialect::Mysql => "metadata IS NULL OR CAST(metadata AS CHAR) IN ('', '[]', 'null')",
+        };
+        format!(
+            "SELECT id FROM media_source WHERE protocol = 'file' \
+             AND ({missing} OR file_duration IS NULL) ORDER BY id"
+        )
+    };
+    sqlx::query_scalar::<_, i64>(&sql)
+        .fetch_all(db.pool())
+        .await
+        .context("查询手动探测媒体源失败")
+}
+
+/// 生成 SQL 参数占位符：PostgreSQL 用 `$n`，SQLite/MySQL 用 `?`。
+fn probe_param(db: &Db, index: usize) -> String {
+    if db.dialect() == Dialect::Postgres {
+        format!("${index}")
+    } else {
+        "?".to_string()
+    }
+}
+
+/// 生成 JSON 列参数表达式；PostgreSQL 显式转为 JSONB，兼容 Any 驱动的文本绑定。
+fn probe_json_param(db: &Db, index: usize) -> String {
+    let marker = probe_param(db, index);
+    if db.dialect() == Dialect::Postgres {
+        format!("CAST({marker} AS JSONB)")
+    } else {
+        marker
+    }
+}
+
+/// 生成三方言的 NULL 安全相等条件，供目标与来源指纹快照比较。
+fn probe_nullable_eq(db: &Db, column: &str, index: usize) -> String {
+    let marker = probe_param(db, index);
+    match db.dialect() {
+        Dialect::Sqlite => format!("{column} IS {marker}"),
+        Dialect::Postgres => format!("{column} IS NOT DISTINCT FROM {marker}"),
+        Dialect::Mysql => format!("{column} <=> {marker}"),
+    }
+}
+
+/// 判断序列化结果是否非空 JSON 数组（空数组、null 或损坏内容都视为无新信息）。
+fn has_nonempty_json_array(value: Option<&str>) -> bool {
+    value
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .and_then(|v| v.as_array().map(|items| !items.is_empty()))
+        .unwrap_or(false)
+}
+
+/// 判断快照是否已有可用的探测历史（非空流/章节或有效时长）。
+fn has_usable_history(snapshot: &ProbeSourceSnapshot) -> bool {
+    has_nonempty_json_array(snapshot.metadata.as_deref())
+        || has_nonempty_json_array(snapshot.chapters.as_deref())
+        || snapshot.file_duration.is_some_and(|duration| duration > 0)
+}
+
+/// 核对两条快照的身份、状态、目标、origin 指纹、结果版本与已有可写字段是否一致。
+fn probe_snapshot_matches(left: &ProbeSourceSnapshot, right: &ProbeSourceSnapshot) -> bool {
+    left.id == right.id
+        && left.item_id == right.item_id
+        && left.uuid == right.uuid
+        && left.status == right.status
+        && left.protocol == right.protocol
+        && left.path == right.path
+        && left.remote_path == right.remote_path
+        && left.origin_path == right.origin_path
+        && left.origin_mtime_ns == right.origin_mtime_ns
+        && left.origin_size == right.origin_size
+        && left.container == right.container
+        && left.file_size == right.file_size
+        && left.file_duration == right.file_duration
+        && left.metadata == right.metadata
+        && left.chapters == right.chapters
+        && left.updated_at == right.updated_at
+}
+
+/// 待探测本地源 id 队列；仅 `status='pending' AND protocol='file'`，按 id 稳定排序。
+///
+/// # Errors
+///
+/// 数据库查询失败时返回错误。
+pub async fn list_pending_file_source_ids(db: &Db, batch: i64) -> Result<Vec<i64>> {
+    let marker = probe_param(db, 1);
+    let sql = format!(
+        "SELECT id FROM media_source \
+         WHERE status = 'pending' AND protocol = 'file' ORDER BY id LIMIT {marker}"
+    );
+    sqlx::query_scalar::<_, i64>(&sql)
+        .bind(batch)
+        .fetch_all(db.pool())
+        .await
+        .context("查询待探测本地源失败")
 }

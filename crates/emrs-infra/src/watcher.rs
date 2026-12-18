@@ -25,10 +25,14 @@ use emrs_core::scan::ScanWaker;
 
 /// debounce 聚合窗口。
 const DEBOUNCE: Duration = Duration::from_secs(5);
+/// stop 等待事件循环退出的上限；超时强制 abort 并回收任务句柄。
+const WATCH_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct WatchState {
     watcher: Option<notify::RecommendedWatcher>,
     roots: Vec<PathBuf>,
+    /// 会话事件循环任务；stop 时有限等待，超时 abort 并 await 回收。
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// 库目录监听器（进程内单例语义，由 AppState 持有）。
@@ -49,6 +53,7 @@ impl LibraryWatcher {
             state: tokio::sync::Mutex::new(WatchState {
                 watcher: None,
                 roots: Vec::new(),
+                task: None,
             }),
             db,
             waker: None,
@@ -62,6 +67,7 @@ impl LibraryWatcher {
             state: tokio::sync::Mutex::new(WatchState {
                 watcher: None,
                 roots: Vec::new(),
+                task: None,
             }),
             db,
             waker: Some(waker),
@@ -72,6 +78,8 @@ impl LibraryWatcher {
     /// 开始监听一组库根；返回（成功监听的根, 失败的根及原因）。
     /// 重复调用会先停掉旧监听再重建（合并新根）。
     pub async fn start(&self, roots: Vec<PathBuf>) -> Result<(Vec<String>, Vec<(String, String)>)> {
+        // 先终止旧会话并等待其事件循环退出，避免旧任务滞留或重复入队。
+        self.stop().await;
         // 归一化 + 去重 + 过滤不存在目录
         let mut canonical: Vec<PathBuf> = Vec::new();
         let mut failed: Vec<(String, String)> = Vec::new();
@@ -91,7 +99,10 @@ impl LibraryWatcher {
         let mut watcher = notify::recommended_watcher(
             move |res: std::result::Result<notify::Event, notify::Error>| {
                 if let Ok(ev) = res {
-                    // 只关心文件系统变更路径，忽略错误事件
+                    // 只关心写入类事件：忽略纯读取、打开及非写入关闭，避免扫描自触发。
+                    if !is_write_event(ev.kind) {
+                        return;
+                    }
                     for p in ev.paths {
                         let _ = tx.blocking_send(p);
                     }
@@ -109,19 +120,14 @@ impl LibraryWatcher {
         // 先使旧会话失效，再装新 watcher
         let session_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
 
-        let mut st = self.state.lock().await;
-        st.watcher = Some(watcher);
-        st.roots = canonical.clone();
-        drop(st);
-
         let ok: Vec<String> = canonical.iter().map(|p| p.display().to_string()).collect();
 
         // 事件循环：debounce 聚合 → 匹配库根 → 入队 scan_job + 唤醒
         let db = self.db.clone();
         let waker = self.waker.clone();
         let generation = Arc::clone(&self.generation);
-        let roots = canonical;
-        tokio::spawn(async move {
+        let roots = canonical.clone();
+        let handle = tokio::spawn(async move {
             let mut pending: HashSet<PathBuf> = HashSet::new();
             let timer = tokio::time::sleep(DEBOUNCE);
             tokio::pin!(timer);
@@ -131,10 +137,15 @@ impl LibraryWatcher {
                     break; // 会话已被 stop()/重启替换
                 }
                 tokio::select! {
-                    Some(path) = rx.recv() => {
-                        pending.insert(path);
-                        // 收到新事件即重置聚合窗口
-                        timer.as_mut().reset(tokio::time::Instant::now() + DEBOUNCE);
+                    maybe = rx.recv() => {
+                        match maybe {
+                            Some(path) => {
+                                pending.insert(path);
+                                // 收到新事件即重置聚合窗口
+                                timer.as_mut().reset(tokio::time::Instant::now() + DEBOUNCE);
+                            }
+                            None => break, // watcher drop：立即退出，不等待 debounce
+                        }
                     }
                     _ = &mut timer, if !pending.is_empty() => {
                         // 扫描前再查一次代数，防止 stop 与 timer 竞态
@@ -157,21 +168,41 @@ impl LibraryWatcher {
                         // 挂起 timer 直到下一个事件
                         timer.as_mut().reset(tokio::time::Instant::now() + DEBOUNCE);
                     }
-                    else => break, // rx 关闭（watcher drop）
                 }
             }
         });
 
+        let mut st = self.state.lock().await;
+        st.watcher = Some(watcher);
+        st.roots = canonical;
+        st.task = Some(handle);
+        drop(st);
         Ok((ok, failed))
     }
 
     /// 停止监听。
+    ///
+    /// 先推进会话代数并 drop 底层 watcher 关闭事件通道，再有限等待事件循环退出；
+    /// 超时则 abort 并 await 回收，不遗留 detached 任务。
     pub async fn stop(&self) {
         // 先递增代数（事件循环立即失效），再 drop watcher
         self.generation.fetch_add(1, Ordering::SeqCst);
-        let mut st = self.state.lock().await;
-        st.watcher = None; // drop watcher → 事件通道关闭 → 事件循环退出
-        st.roots.clear();
+        let task = {
+            let mut st = self.state.lock().await;
+            st.watcher = None; // drop watcher → 事件通道关闭 → 事件循环退出
+            st.roots.clear();
+            st.task.take()
+        };
+        if let Some(mut task) = task {
+            let timed_out = tokio::time::timeout(WATCH_STOP_TIMEOUT, &mut task)
+                .await
+                .is_err();
+            if timed_out {
+                tracing::warn!("watch 事件循环停止超时，强制中止并回收");
+                task.abort();
+                let _ = task.await;
+            }
+        }
     }
 
     /// 状态快照。
@@ -192,12 +223,34 @@ async fn enqueue_watch_scan(db: &Db, root: &Path) -> Result<i64> {
     scan_job_store::create(db, library_id, "watch").await
 }
 
-/// 事件路径 → 命中的库根集合（最长前缀匹配）。
+/// 只接受会改变目录内容/结构的事件：create、modify、remove 与 close-write。
+///
+/// 纯读取、打开、close-read/close-any 等访问事件一律过滤，避免扫描读取文件时
+/// 又触发新的 watch 入队。
+fn is_write_event(kind: notify::EventKind) -> bool {
+    use notify::event::{AccessKind, AccessMode};
+    matches!(
+        kind,
+        notify::EventKind::Create(_)
+            | notify::EventKind::Modify(_)
+            | notify::EventKind::Remove(_)
+            | notify::EventKind::Access(AccessKind::Close(AccessMode::Write))
+    )
+}
+
+/// 事件路径 → 命中的库根集合（按文件夹组件取最长/最深根，每个路径只命中一个根）。
 fn match_roots<'a>(pending: &HashSet<PathBuf>, roots: &'a [PathBuf]) -> Vec<&'a Path> {
     let mut hits: Vec<&Path> = Vec::new();
-    for root in roots {
-        if pending.iter().any(|p| p.starts_with(root)) {
-            hits.push(root);
+    for path in pending {
+        let deepest = roots
+            .iter()
+            .filter(|root| path.starts_with(root))
+            .max_by_key(|root| root.components().count());
+        if let Some(root) = deepest {
+            let root = root.as_path();
+            if !hits.contains(&root) {
+                hits.push(root);
+            }
         }
     }
     hits
@@ -215,6 +268,51 @@ mod tests {
         pending.insert(PathBuf::from("/other/b.strm"));
         let hits = match_roots(&pending, &roots);
         assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn match_roots_uses_longest_component_root() {
+        let roots = [PathBuf::from("media"), PathBuf::from("media/movies")];
+        let mut pending = HashSet::new();
+        pending.insert(PathBuf::from("media/movies/Film/a.strm"));
+        pending.insert(PathBuf::from("media/tv/b.strm"));
+        pending.insert(PathBuf::from("median/c.strm"));
+        let mut hits = match_roots(&pending, &roots);
+        hits.sort();
+        assert_eq!(
+            hits,
+            vec![Path::new("media"), Path::new("media/movies")],
+            "每个路径只匹配最长组件根；median 不得误配 media"
+        );
+    }
+
+    #[test]
+    fn write_event_filter_keeps_mutations_and_close_write() {
+        use notify::EventKind;
+        use notify::event::{
+            AccessKind, AccessMode, CreateKind, DataChange, ModifyKind, RemoveKind,
+        };
+        for kind in [
+            EventKind::Create(CreateKind::File),
+            EventKind::Create(CreateKind::Folder),
+            EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+            EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::To)),
+            EventKind::Remove(RemoveKind::File),
+            EventKind::Access(AccessKind::Close(AccessMode::Write)),
+        ] {
+            assert!(is_write_event(kind), "{kind:?} 应保留");
+        }
+        for kind in [
+            EventKind::Access(AccessKind::Open(AccessMode::Read)),
+            EventKind::Access(AccessKind::Open(AccessMode::Write)),
+            EventKind::Access(AccessKind::Read),
+            EventKind::Access(AccessKind::Close(AccessMode::Read)),
+            EventKind::Access(AccessKind::Close(AccessMode::Any)),
+            EventKind::Any,
+            EventKind::Other,
+        ] {
+            assert!(!is_write_event(kind), "{kind:?} 应过滤");
+        }
     }
 }
 

@@ -15,11 +15,13 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
 
-use emrs_core::playback::local_file_path;
 use emrs_infra::db::Db;
-use emrs_infra::stores::scan_job_store;
-use emrs_service::importer::stages::ScanStage;
-use emrs_service::job::JobStatus;
+use emrs_infra::probe::DEFAULT_PROBE_TIMEOUT;
+use emrs_infra::scanner::{ProbeOutcome, Scanner};
+use emrs_infra::stores::library_store::{self, ScanLibraryRow};
+use emrs_infra::stores::media_store;
+use emrs_infra::stores::scan_job_store::{self, ScanBatchState, ScanBatchStatus};
+use emrs_service::importer::pipeline::PIPELINE_DISABLED_ERROR;
 
 use crate::state::AppState;
 
@@ -38,26 +40,20 @@ async fn library_roots(st: &AppState) -> Vec<PathBuf> {
     rows.into_iter().map(PathBuf::from).collect()
 }
 
-/// POST /admin/library/scan/start：入队异步扫描（scan_job 化），返回 job id。
+/// POST /admin/library/scan/start：单事务按库创建共享 batch_id 的 pending 任务。
+///
+/// 一库多挂载点只写一行（消费时扫描该库全部路径）；`job_id` 即批次 UUID，可在
+/// 重启后继续 GET/DELETE。创建失败整体回滚，不再轮询内存 JobManager。
 pub(super) async fn start_scan(
     State(st): State<AppState>,
     body: Option<axum::extract::Json<ScanInput>>,
 ) -> Response {
     let path = body.and_then(|axum::extract::Json(b)| b.path);
 
-    // 解析要扫描的媒体库——扫描只作用于已登记的库，**绝不在扫描时新建库**（新建请到「媒体库」页）。
-    // 按 library_id 去重：一库多挂载点只入队一次（Pipeline 消费时按库扫描其全部 path，避免重复扫描）。
-    let libs: Vec<(i64, String)> = match path.as_deref().map(str::trim) {
+    // 扫描只作用于已登记媒体库，绝不在扫描时新建库；未指定路径时取全部有挂载点的库。
+    let libs: Vec<ScanLibraryRow> = match path.as_deref().map(str::trim) {
         Some(p) if !p.is_empty() => {
-            match sqlx::query_as::<_, (i64, String)>(
-                "SELECT l.id, l.name FROM library l \
-                 JOIN library_path lp ON lp.library_id = l.id \
-                 WHERE lp.path = ? LIMIT 1",
-            )
-            .bind(p)
-            .fetch_optional(st.db.pool())
-            .await
-            {
+            match library_store::find_scan_library_by_path(&st.db, p).await {
                 Ok(Some(row)) => vec![row],
                 Ok(None) => {
                     return (
@@ -72,14 +68,7 @@ pub(super) async fn start_scan(
                 }
             }
         }
-        _ => match sqlx::query_as::<_, (i64, String)>(
-            "SELECT l.id, l.name FROM library l \
-             WHERE l.id IN (SELECT DISTINCT library_id FROM library_path) \
-             ORDER BY l.id",
-        )
-        .fetch_all(st.db.pool())
-        .await
-        {
+        _ => match library_store::list_scan_libraries(&st.db).await {
             Ok(rows) => rows,
             Err(e) => {
                 tracing::error!(error = %e, "start_scan: list libraries failed");
@@ -95,94 +84,83 @@ pub(super) async fn start_scan(
             .into_response();
     }
 
-    // 入队：每库一行 scan_job(pending)；Pipeline scan 循环是唯一消费者。
-    let stage = ScanStage::new(st.db.clone());
-    let roots_display: Vec<String> = libs.iter().map(|(_, n)| n.clone()).collect();
-    let mut job_rows: Vec<i64> = Vec::new();
-    for (lid, _) in &libs {
-        match stage.create_scan_job(*lid, "admin").await {
-            Ok(id) => job_rows.push(id),
-            Err(e) => {
-                tracing::warn!(library_id = lid, error = %e, "扫描入队失败");
-            }
+    let library_ids: Vec<i64> = libs.iter().map(|lib| lib.id).collect();
+    let created = match scan_job_store::create_batch(&st.db, &library_ids, "admin").await {
+        Ok(created) => created,
+        Err(e) => {
+            tracing::error!(error = %e, "扫描入队失败");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "扫描入队失败").into_response();
         }
-    }
-    if job_rows.is_empty() {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "扫描入队失败").into_response();
-    }
-    st.pipeline.notify_scan();
-
-    let db = st.db.clone();
-    let jobs = st.jobs.clone();
-
-    let job_id = st.jobs.spawn("scan", move |job_id| async move {
-        let poll_rows = || async { scan_job_store::poll_status_batch(&db, &job_rows).await };
-
-        let mut canceled = false;
-        loop {
-            let rows = poll_rows().await;
-            let active = rows
-                .iter()
-                .filter(|r| r.status == "pending" || r.status == "running")
-                .count();
-            if active == 0 {
-                break;
-            }
-            if jobs.is_cancelled(&job_id) {
-                // 协作式取消：撤销尚未开跑的行；running 行由流水线跑完（粒度同旧实现）
-                scan_job_store::cancel_pending_batch(&db, &job_rows).await;
-                canceled = true;
-                break;
-            }
-            let pending = rows.iter().filter(|r| r.status == "pending").count();
-            jobs.set_progress(
-                &job_id,
-                format!("扫描中 running={} pending={}", active - pending, pending),
+    };
+    if st.pipeline.is_enabled() {
+        st.pipeline.notify_scan();
+    } else {
+        // 禁用流水线时没有消费者：直接结算为 failed，不能让批次永远 pending。
+        if let Err(e) =
+            scan_job_store::fail_batch(&st.db, &created.batch_id, PIPELINE_DISABLED_ERROR).await
+        {
+            tracing::error!(
+                batch_id = %created.batch_id,
+                error = %e,
+                "禁用流水线时结算扫描批次失败"
             );
-            tokio::time::sleep(Duration::from_millis(800)).await;
+            // 结算失败时唤醒禁用收口循环重试，避免批次滞留 pending。
+            st.pipeline.notify_scan();
         }
+    }
 
-        // 终态汇总（media 对齐旧口径：updated_items 即扫描媒体数）
-        let rows = poll_rows().await;
-        let media: i64 = rows
-            .iter()
-            .filter(|r| r.status != "canceled")
-            .map(|r| r.updated)
-            .sum();
-        let errors: i64 = rows.iter().filter(|r| r.status == "failed").count() as i64;
-
-        Ok(json!({
-            "roots": roots_display,
-            "media": media,
-            "errors": errors,
-            "jobs": job_rows.len(),
-            "canceled": canceled,
-        }))
-    });
-
-    axum::Json(json!({ "job_id": job_id.to_string(), "kind": "scan" })).into_response()
+    axum::Json(json!({ "job_id": created.batch_id, "kind": "scan" })).into_response()
 }
 
-/// GET /admin/library/scan/{id}：扫描 job 状态轮询。
-pub(super) async fn get_scan_job(State(st): State<AppState>, Path(id): Path<String>) -> Response {
-    match uuid::Uuid::parse_str(&id) {
-        Ok(uid) => match st.jobs.get(&uid) {
-            Some(view) => {
-                let mut body = view.to_json();
-                // running 状态附带取消入口说明
-                if view.status == JobStatus::Running {
-                    body["cancel_hint"] = json!("DELETE /admin/library/scan/{id} 可取消");
-                }
-                axum::Json(body).into_response()
-            }
-            None => StatusCode::NOT_FOUND.into_response(),
+/// 把数据库批次聚合映射为与旧内存 `JobView` 字段兼容的扫描任务 JSON。
+fn scan_job_view_json(id: &str, batch: &ScanBatchStatus) -> serde_json::Value {
+    let progress = match batch.state {
+        ScanBatchState::Running => {
+            format!("扫描中 running={} pending={}", batch.running, batch.pending)
+        }
+        _ => String::new(),
+    };
+    let mut body = json!({
+        "id": id,
+        "kind": "scan",
+        "status": batch.state.as_str(),
+        "progress": progress,
+        "summary": {
+            "roots": &batch.roots,
+            "media": batch.media,
+            "errors": batch.errors,
+            "jobs": batch.jobs.len(),
+            "canceled": batch.canceled,
         },
-        Err(_) => (StatusCode::BAD_REQUEST, "job id 格式错误").into_response(),
+        "error": &batch.error,
+        "created_at": &batch.created_at,
+        "finished_at": &batch.finished_at,
+    });
+    if batch.state == ScanBatchState::Running {
+        body["cancel_hint"] = json!("DELETE /admin/library/scan/{id} 可取消");
+    }
+    body
+}
+
+/// GET /admin/library/scan/{id}：直接按批次 UUID 聚合数据库中的扫描任务状态。
+pub(super) async fn get_scan_job(State(st): State<AppState>, Path(id): Path<String>) -> Response {
+    let Ok(uid) = uuid::Uuid::parse_str(&id) else {
+        return (StatusCode::BAD_REQUEST, "job id 格式错误").into_response();
+    };
+    let batch_id = uid.to_string();
+    match scan_job_store::batch_status(&st.db, &batch_id).await {
+        Ok(Some(batch)) => axum::Json(scan_job_view_json(&batch_id, &batch)).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => {
+            tracing::error!(batch_id, error = %e, "get_scan_job failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
     }
 }
 
-/// DELETE /admin/library/scan/{id}：请求取消扫描 job（协作式）。
-/// 对齐 `cancel_hint`：仅 running 任务可取消；已完成/不存在返回 404。
+/// DELETE /admin/library/scan/{id}：协作取消批次中未终态的任务。
+///
+/// 仅当存在 pending/running 行并成功置 canceled 时返回 204；已完成/已取消/未知批次 404。
 pub(super) async fn cancel_scan_job(
     State(st): State<AppState>,
     Path(id): Path<String>,
@@ -190,9 +168,13 @@ pub(super) async fn cancel_scan_job(
     let Ok(uid) = uuid::Uuid::parse_str(&id) else {
         return (StatusCode::BAD_REQUEST, "job id 格式错误").into_response();
     };
-    match st.jobs.cancel(&uid) {
-        true => StatusCode::NO_CONTENT.into_response(),
-        false => StatusCode::NOT_FOUND.into_response(),
+    match scan_job_store::cancel_batch(&st.db, &uid.to_string()).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => {
+            tracing::error!(batch_id = %uid, error = %e, "cancel_scan_job failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
     }
 }
 
@@ -369,7 +351,7 @@ pub(super) async fn get_scrape_job(State(st): State<AppState>, Path(id): Path<St
 /// probe/start 查询参数。
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct ProbeOpts {
-    /// 强制回填：true 时重探所有本地视频，否则仅缺失流信息的。
+    /// 强制纳入全部本地视频；仍只补缺失字段，不覆盖已有可用探测结果。
     force: Option<String>,
 }
 
@@ -382,43 +364,27 @@ impl ProbeOpts {
     }
 }
 
-/// POST /admin/library/probe/start：对本地视频执行 ffprobe 探测并回填流信息。
-/// 默认仅处理缺失 metadata 的视频；`?force=1` 强制回填所有本地视频。
-/// （自动探测由 Probe 阶段消费 media_source.status='pending' 完成，此处是手动工具。）
+/// POST /admin/library/probe/start：对本地视频执行统一探测并回填流信息。
+/// 默认仅处理缺失 metadata/时长的视频；`?force=1` 纳入全部本地视频，但失败、空结果
+/// 或过期快照都不会覆盖已有可用结果。自动探测仍由 Probe 阶段消费 pending 源。
 pub(super) async fn start_probe(
     State(st): State<AppState>,
     Query(opts): Query<ProbeOpts>,
 ) -> Response {
-    use emrs_infra::probe::{container_for, probe_duration, probe_media};
-
-    // 缺失流信息/时长的本地视频：metadata 为 NULL / 空串 / "[]"（无 ffprobe 时的
-    // 空结果），或时长缺失（fragmented MP4 等头部解析拿不到、需要 ffprobe 回填的容器）。
-    let metadata_condition = if opts.force() {
-        // 强制回填：查询所有本地视频（不删旧数据，探测后直接覆盖）
-        String::new()
-    } else {
-        " AND (ms.metadata IS NULL OR ms.metadata = '' OR ms.metadata = '[]' \
-         OR ms.file_duration IS NULL)"
-            .to_string()
+    let force = opts.force();
+    let source_ids = match media_store::list_probe_source_ids(&st.db, force).await {
+        Ok(ids) => ids,
+        Err(error) => {
+            tracing::error!(error = %error, "probe: 查询待探测媒体失败");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "查询待探测媒体失败").into_response();
+        }
     };
-    let sql = format!(
-        "SELECT ms.uuid, COALESCE(ms.path, ms.remote_path) AS path_url FROM media_source ms \
-         WHERE ms.protocol = 'file'{metadata_condition}"
-    );
-    let rows: Vec<(String, Option<String>)> =
-        match sqlx::query_as(&sql).fetch_all(st.db.pool()).await {
-            Ok(rows) => rows,
-            Err(e) => {
-                tracing::error!(error = %e, "probe: 查询待探测媒体失败");
-                return (StatusCode::INTERNAL_SERVER_ERROR, "查询待探测媒体失败").into_response();
-            }
-        };
-    let pending = rows.len();
+    let pending = source_ids.len();
     if pending == 0 {
         return axum::Json(json!({
             "job_id": null,
             "kind": "probe",
-            "force": opts.force(),
+            "force": force,
             "pending": 0,
             "message": "没有需要回填流信息的本地视频",
         }))
@@ -427,62 +393,36 @@ pub(super) async fn start_probe(
 
     let db = st.db.clone();
     let jobs = st.jobs.clone();
-    let force = opts.force();
     let job_id = st.jobs.spawn("probe", move |job_id| async move {
+        let scanner = Scanner::new(db, String::new());
         let mut updated = 0usize;
         let mut missing = 0usize;
         let mut failed = 0usize;
-        for (i, (uuid, path_url)) in rows.iter().enumerate() {
+        for (i, source_id) in source_ids.iter().enumerate() {
             if jobs.is_cancelled(&job_id) {
                 break;
             }
-            jobs.set_progress(&job_id, format!("探测 {i}/{}", rows.len()));
-
-            let local = path_url
-                .as_deref()
-                .map(local_file_path)
-                .unwrap_or(std::borrow::Cow::Borrowed(""));
-            let local: &str = local.as_ref();
-            let p = std::path::Path::new(local);
-            if !p.exists() {
-                missing += 1;
-                continue;
-            }
-            let media = probe_media(p).await;
-            // 原生头部解析优先，ffprobe format.duration 兜底（与 ProbeStage 同规则）
-            let file_second = probe_duration(p).await.or(media.format_duration);
-            let file_size = tokio::fs::metadata(p).await.map(|m| m.len() as i64).ok();
-            let container = p
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase())
-                .and_then(|e| container_for(e.as_str()))
-                .map(String::from);
-            let metadata = serde_json::to_string(&media.streams).unwrap_or_else(|_| "[]".to_string());
-            let chapters_json =
-                serde_json::to_string(&media.chapters).unwrap_or_else(|_| "[]".to_string());
-            let now = crate::emby::format_time_now();
-
-            let res = sqlx::query(
-                "UPDATE media_source \
-                 SET metadata = ?, chapters = ?, file_size = ?, file_duration = ?, container = ?, updated_at = ? \
-                 WHERE uuid = ?",
-            )
-            .bind(&metadata)
-            .bind(&chapters_json)
-            .bind(file_size)
-            .bind(file_second)
-            .bind(&container)
-            .bind(&now)
-            .bind(uuid)
-            .execute(db.pool())
-            .await;
-            match res {
-                Ok(r) if r.rows_affected() > 0 => updated += 1,
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!(uuid, error = %e, "probe: 回填 file_metadata 失败");
+            jobs.set_progress(&job_id, format!("探测 {i}/{}", source_ids.len()));
+            let result = if force {
+                scanner
+                    .probe_media_source_force(*source_id, DEFAULT_PROBE_TIMEOUT)
+                    .await
+            } else {
+                scanner
+                    .probe_media_source_with_timeout(*source_id, DEFAULT_PROBE_TIMEOUT)
+                    .await
+            };
+            match result {
+                Ok(ProbeOutcome::Updated) => updated += 1,
+                Ok(ProbeOutcome::Missing) => missing += 1,
+                Ok(ProbeOutcome::Failed) => {
                     failed += 1;
+                    tracing::warn!(media_source_id = *source_id, "probe: ffprobe 探测失败");
+                }
+                Ok(ProbeOutcome::Unchanged | ProbeOutcome::Superseded) => {}
+                Err(error) => {
+                    tracing::error!(media_source_id = *source_id, error = %error, "probe: 结果落库失败");
+                    return Err(error);
                 }
             }
         }
