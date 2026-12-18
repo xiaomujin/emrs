@@ -1,4 +1,4 @@
-//! 集成测试：STRM 导入 → Items/首页 → PlaybackInfo → 302 播放 → 进度 → 续看闭环。
+//! 集成测试：STRM 导入 → `/Users/{uid}/Items*` 浏览 → PlaybackInfo → 票据/直链 307 → 进度 → 续看闭环。
 //!
 //! 验收标准："导入样例目录后首页有数据、真实播放可跑、续看位置保存"。
 
@@ -18,6 +18,7 @@ use emrs_service::importer::Importer;
 
 const API_KEY: &str = "master-key-1";
 
+/// 构建隔离的测试 AppState：临时 SQLite、alice 用户，并禁用 strm 后台探测（测试不触网）。
 async fn test_state() -> AppState {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -42,6 +43,7 @@ async fn test_state() -> AppState {
         },
         playback: emrs_core::config::PlaybackConfig {
             signing_key: Some("test-signing-key".into()),
+            strm_probe_backfill: false,
             ..Default::default()
         },
         ..Config::default()
@@ -133,8 +135,7 @@ fn auth_get(path: &str) -> Request<Body> {
         .unwrap()
 }
 
-/// 暂被注释的测试（依赖被注释掉的 `/Items` 路由）还会用，保留以恢复测试。
-#[allow(dead_code)]
+/// 以真实用户 token 发 GET 请求（浏览、续看、收藏等按用户身份读取）。
 fn user_get(path: &str, token: &str) -> Request<Body> {
     Request::get(path)
         .header("X-Emby-Token", token)
@@ -142,7 +143,7 @@ fn user_get(path: &str, token: &str) -> Request<Body> {
         .unwrap()
 }
 
-#[allow(dead_code)]
+/// 以真实用户 token 发 JSON POST 请求（开播/进度/收藏/已看等写操作）。
 fn user_post(path: &str, body: Value, token: &str) -> Request<Body> {
     Request::post(path)
         .header("X-Emby-Token", token)
@@ -152,7 +153,6 @@ fn user_post(path: &str, body: Value, token: &str) -> Request<Body> {
 }
 
 /// 登录 alice 拿用户 token（进度/续看按真实用户身份走）。
-#[allow(dead_code)]
 async fn login_token(app: &axum::Router) -> String {
     let req = Request::post("/Users/AuthenticateByName")
         .header("content-type", "application/json")
@@ -170,10 +170,60 @@ async fn login_token(app: &axum::Router) -> String {
     v["AccessToken"].as_str().unwrap().to_string()
 }
 
-/*
-/// 全链路：导入 → 列表 → 详情/季/集 → PlaybackInfo → 302 → 进度 → Resume → Stopped → NextUp。
-/// 暂注释：依赖被注释掉的 `/Items` 列表与 `/Items/{id}` 详情路由（重构中），
-/// 待路由恢复后取消注释；person 兼容断言见 person_detail_and_filter。
+/// 断言 ItemId 为 `i-{正整数}` 并返回其数值；错误信息带原始 ID。
+fn item_id_num(raw: &str) -> u64 {
+    raw.strip_prefix("i-")
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| panic!("ItemId 应为 i-{{正整数}}: {raw}"))
+}
+
+/// 以真实用户 token GET 某路径，断言 200 并解析 JSON；错误信息带请求路径。
+async fn get_json(app: &axum::Router, path: &str, token: &str) -> Value {
+    let res = app.clone().oneshot(user_get(path, token)).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET {path} 应返回 200，实际 {status}"
+    );
+    if bytes.is_empty() {
+        return Value::Null;
+    }
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("GET {path} 响应不是合法 JSON: {e}"))
+}
+
+/// 以真实用户 token POST JSON，断言期望状态并解析 JSON（204 空响应体返回 Null）。
+/// 错误信息带请求路径。
+async fn post_json(
+    app: &axum::Router,
+    path: &str,
+    body: Value,
+    token: &str,
+    expected: StatusCode,
+) -> Value {
+    let res = app
+        .clone()
+        .oneshot(user_post(path, body, token))
+        .await
+        .unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        status, expected,
+        "POST {path} 应返回 {expected}，实际 {status}"
+    );
+    if bytes.is_empty() {
+        return Value::Null;
+    }
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("POST {path} 响应不是合法 JSON: {e}"))
+}
+
+/// 全链路：导入 → 列表 → 详情/季/集 → PlaybackInfo → 票据/直链 307 → 进度 → Resume → Stopped → NextUp → 收藏。
+///
+/// 验收面为当前 Emby HTTP 路由：`/Users/{uid}/Items*`、带 `i-` 前缀的 ItemId、短票据 `/s/{ticket}`
+/// 与 307 跳转；上报与用户态读取使用真实用户登录 token。
 #[tokio::test]
 async fn full_pipeline() {
     let state = test_state().await;
@@ -192,120 +242,103 @@ async fn full_pipeline() {
     let app = router(state.clone());
     let token = login_token(&app).await;
 
-    // ---- Items 列表（Movie）----
-    let res = app
-        .clone()
-        .oneshot(auth_get("/Items?IncludeItemTypes=Movie"))
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    let v = json_body(res).await;
+    // ---- Movie / Series 列表 ----
+    let v = get_json(&app, "/Users/1/Items?IncludeItemTypes=Movie", &token).await;
     assert_eq!(v["TotalRecordCount"], 1);
     let movie_id = v["Items"][0]["Id"].as_str().unwrap().to_string();
-    assert!(
-        !movie_id.contains('-') && movie_id.parse::<u64>().is_ok(),
-        "Movie ItemId 应为纯数字: {movie_id}"
-    );
+    item_id_num(&movie_id);
     assert_eq!(v["Items"][0]["Type"], "Movie");
-    // 增强后：文件名解析剥离年份标记，标题为清洗后的 "Big Buck Bunny"
+    // 文件名解析剥离年份标记，标题为清洗后的 "Big Buck Bunny"
     assert_eq!(v["Items"][0]["Name"], "Big Buck Bunny");
 
-    // ---- Series 列表 ----
-    let res = app
-        .clone()
-        .oneshot(auth_get("/Items?IncludeItemTypes=Series"))
-        .await
-        .unwrap();
-    let v = json_body(res).await;
+    let v = get_json(&app, "/Users/1/Items?IncludeItemTypes=Series", &token).await;
     assert_eq!(v["TotalRecordCount"], 1);
     let series_id = v["Items"][0]["Id"].as_str().unwrap().to_string();
+    item_id_num(&series_id);
     assert_eq!(v["Items"][0]["Name"], "Test Show");
 
-    // ---- ItemId 详情（Movie / Series）----
-    let res = app
-        .clone()
-        .oneshot(auth_get(&format!("/Items/{movie_id}")))
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK, "纯数字 ItemId 应可查详情");
-    let res = app
-        .clone()
-        .oneshot(auth_get(&format!("/Items/{series_id}")))
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
+    // ---- 详情（Movie / Series）：当前路由为 /Users/{uid}/Items/{id} ----
+    let v = get_json(&app, &format!("/Users/1/Items/{movie_id}"), &token).await;
+    assert_eq!(v["Type"], "Movie");
+    assert_eq!(v["Id"].as_str(), Some(movie_id.as_str()));
+    let v = get_json(&app, &format!("/Users/1/Items/{series_id}"), &token).await;
+    assert_eq!(v["Type"], "Series");
 
     // ---- 季 ----
-    let res = app
-        .clone()
-        .oneshot(auth_get(&format!("/Shows/{series_id}/Seasons")))
-        .await
-        .unwrap();
-    let v = json_body(res).await;
+    let v = get_json(&app, &format!("/Shows/{series_id}/Seasons"), &token).await;
     assert_eq!(v["TotalRecordCount"], 1);
     let season_id = v["Items"][0]["Id"].as_str().unwrap().to_string();
-    assert!(!season_id.contains('-') && season_id.parse::<u64>().is_ok());
+    item_id_num(&season_id);
     assert_eq!(v["Items"][0]["IndexNumber"], 1);
 
-    // season 统一支持：标记已看不应被 resolve_item_id 拒绝（原返回 404）
-    let res = app
-        .clone()
-        .oneshot(
-            Request::post(format!("/Users/1/PlayedItems/{season_id}"))
-                .header("X-Emby-Token", &token)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK, "season 标记已看应被支持");
+    // season 统一支持：标记已看不应被 resolve_item_id 拒绝
+    let v = post_json(
+        &app,
+        &format!("/Users/1/PlayedItems/{season_id}"),
+        serde_json::json!({}),
+        &token,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(v["Played"], true, "已看端点应回读 UserData.Played=true");
 
-    // ---- 集（含剧集信息）----
-    let res = app
-        .clone()
-        .oneshot(auth_get(&format!(
-            "/Shows/{series_id}/Episodes?SeasonId={season_id}"
-        )))
-        .await
-        .unwrap();
-    let v = json_body(res).await;
+    // ---- 集（含剧集信息）：按集号收集，不依赖返回顺序 ----
+    let v = get_json(
+        &app,
+        &format!("/Shows/{series_id}/Episodes?SeasonId={season_id}"),
+        &token,
+    )
+    .await;
     assert_eq!(v["TotalRecordCount"], 2, "两集都应存在（集号提取不覆盖）");
-    assert_eq!(v["Items"][0]["IndexNumber"], 1);
-    assert_eq!(v["Items"][1]["IndexNumber"], 2);
-    assert_eq!(v["Items"][0]["SeriesName"], "Test Show", "集应携带剧集信息");
-    assert_eq!(v["Items"][0]["SeriesId"], series_id);
-    let ep1_id = v["Items"][0]["Id"].as_str().unwrap().to_string();
-    assert!(!ep1_id.contains('-') && ep1_id.parse::<u64>().is_ok());
+    let mut ep_by_number = std::collections::BTreeMap::new();
+    for item in v["Items"].as_array().unwrap() {
+        let number = item["IndexNumber"].as_i64().expect("Episode 应有集号");
+        let id = item["Id"].as_str().expect("Episode 应有 Id").to_string();
+        item_id_num(&id);
+        assert_eq!(item["SeriesName"], "Test Show", "集应携带剧集信息");
+        assert_eq!(
+            item["SeriesId"].as_str(),
+            Some(series_id.as_str()),
+            "集的 SeriesId 应指向所属剧集"
+        );
+        assert!(
+            ep_by_number.insert(number, id).is_none(),
+            "集号不应重复: {number}"
+        );
+    }
+    assert_eq!(
+        ep_by_number.keys().copied().collect::<Vec<_>>(),
+        vec![1, 2],
+        "应导入集号 1、2 各一集"
+    );
+    let ep1_id = ep_by_number.remove(&1).unwrap();
+    let ep2_id = ep_by_number.remove(&2).unwrap();
 
-    // ---- Episode 详情（纯数字直查）----
-    let res = app
-        .clone()
-        .oneshot(auth_get(&format!("/Items/{ep1_id}")))
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK, "纯数字 ItemId 应可查详情");
-    let v = json_body(res).await;
+    // ---- Episode 详情（带前缀直查）----
+    let v = get_json(&app, &format!("/Users/1/Items/{ep1_id}"), &token).await;
     assert_eq!(v["Type"], "Episode");
+    assert_eq!(v["SeriesId"].as_str(), Some(series_id.as_str()));
 
-    // ---- Latest（最新入库）----
-    let res = app
-        .clone()
-        .oneshot(auth_get("/Users/1/Items/Latest?Limit=10"))
-        .await
-        .unwrap();
-    let v = json_body(res).await;
-    let arr = v.as_array().unwrap();
-    assert!(arr.len() >= 2, "Latest 应返回入库内容: {arr:?}");
+    // ---- Latest（最新入库）：按名字集合断言，不依赖同时间戳下的枚举顺序 ----
+    let v = get_json(&app, "/Users/1/Items/Latest?Limit=10", &token).await;
+    let mut names: Vec<&str> = v
+        .as_array()
+        .expect("Latest 应返回数组")
+        .iter()
+        .map(|i| i["Name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        vec!["Big Buck Bunny", "Test Show"],
+        "Latest 应返回入库的电影与剧集"
+    );
 
     // ---- PlaybackInfo（Episode）----
-    let res = app
-        .clone()
-        .oneshot(auth_get(&format!("/Items/{ep1_id}/PlaybackInfo")))
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    let v = json_body(res).await;
-    let ms = &v["MediaSources"][0];
+    let v = get_json(&app, &format!("/Items/{ep1_id}/PlaybackInfo"), &token).await;
+    let sources = v["MediaSources"].as_array().expect("MediaSources 应为数组");
+    assert_eq!(sources.len(), 1, "单版本应只返回 1 个 MediaSource");
+    let ms = &sources[0];
     assert!(
         ms["Id"].as_str().is_some_and(|s| !s.is_empty()),
         "MediaSource Id(uuid) 非空"
@@ -323,299 +356,338 @@ async fn full_pipeline() {
     assert_eq!(ms["SupportsTranscoding"], false);
     assert_eq!(ms["SupportsDirectStream"], true);
     assert_eq!(ms["SupportsDirectPlay"], true);
-    assert!(ms["ItemId"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(ms["ItemId"].as_str(), Some(ep1_id.as_str()));
     assert!(ms["Chapters"].as_array().is_some());
-    assert!(ms["MediaStreams"].as_array().is_some());
-    // 有流信息时输出 Bitrate/默认音轨索引
-    let streams = ms["MediaStreams"].as_array().unwrap();
-    if !streams.is_empty() {
-        let first = &streams[0];
-        assert_eq!(first["Type"], "Video", "首流应为视频");
-        assert!(first.get("DisplayTitle").is_some());
-        assert!(first.get("Profile").is_some());
-        assert!(first.get("Level").is_some());
-        assert!(first.get("VideoRange").is_some());
-        assert!(first.get("IsInterlaced").is_some());
-    }
+    // 夹具全为不可达直链且已禁用 strm_probe_backfill：scan 不探测，无流信息。
+    assert!(
+        ms["MediaStreams"].as_array().is_some_and(|s| s.is_empty()),
+        "禁用 strm 探测的直链夹具不应产生 MediaStreams"
+    );
     assert!(v["PlaySessionId"].as_str().is_some_and(|s| !s.is_empty()));
 
-    // ---- 票据播放（无 token 匿名直连 /s/{ticket}）----
-    let res = app
-        .clone()
-        .oneshot(user_get(&direct_url, ""))
-        .await
-        .unwrap();
-    assert!(
-        res.status().is_redirection(),
-        "票据播放应重定向: {}",
-        res.status()
-    );
-    assert_eq!(
-        res.headers().get("location").unwrap(),
-        "https://cdn.example.com/test-show-e1.mp4"
-    );
+    // ---- 票据匿名播放与认证 /Videos 直链（含小写别名）均 307 到直链 ----
+    let redirect_cases = [
+        (
+            "票据播放",
+            Request::get(direct_url.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        ),
+        (
+            "Videos 直链",
+            user_get(&format!("/Videos/{uuid}/stream.mp4"), &token),
+        ),
+        (
+            "小写 /videos 别名",
+            user_get(&format!("/videos/{uuid}/stream.mp4"), &token),
+        ),
+    ];
+    for (label, req) in redirect_cases {
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::TEMPORARY_REDIRECT,
+            "{label}应返回 307"
+        );
+        assert_eq!(
+            res.headers().get("location").unwrap(),
+            "https://cdn.example.com/test-show-e1.mp4",
+            "{label}应重定向到直链"
+        );
+    }
 
-    // ---- 兜底通道：认证后 /Videos/ 直链仍可播 ----
-    let play_path = format!("/Videos/{uuid}/stream.mp4");
-    let res = app.clone().oneshot(auth_get(&play_path)).await.unwrap();
-    assert!(
-        res.status().is_redirection(),
-        "302 播放应重定向: {}",
-        res.status()
-    );
-    assert_eq!(
-        res.headers().get("location").unwrap(),
-        "https://cdn.example.com/test-show-e1.mp4"
-    );
-
-    // 小写变体
-    let res = app
-        .clone()
-        .oneshot(auth_get(&play_path.to_lowercase()))
-        .await
-        .unwrap();
-    assert!(res.status().is_redirection(), "小写 /videos 变体也应可达");
-
-    // ---- 开播（play_count +1，Resume 依据）----
+    // ---- 开播（play_count +1，Resume 依据）与进度上报（真实用户 token）----
     let playing = serde_json::json!({ "ItemId": ep1_id, "PlaySessionId": uuid });
-    let res = app
-        .clone()
-        .oneshot(user_post("/Sessions/Playing", playing, &token))
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    let _ = post_json(
+        &app,
+        "/Sessions/Playing",
+        playing,
+        &token,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
 
-    // ---- 进度上报（播放中）----
+    let progress_ticks = 15_i64 * 60 * 10_000_000; // 15 分钟
     let progress = serde_json::json!({
         "ItemId": ep1_id,
         "PlaySessionId": uuid,
-        "PositionTicks": 15_i64 * 60 * 10_000_000, // 15 分钟
+        "PositionTicks": progress_ticks,
         "IsPaused": false,
     });
-    let res = app
-        .clone()
-        .oneshot(user_post("/Sessions/Playing/Progress", progress, &token))
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    let _ = post_json(
+        &app,
+        "/Sessions/Playing/Progress",
+        progress,
+        &token,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
 
-    // ---- Resume（续看）----
-    let res = app
-        .clone()
-        .oneshot(user_get("/Users/1/Items/Resume", &token))
-        .await
-        .unwrap();
-    let v = json_body(res).await;
-    assert_eq!(v["TotalRecordCount"], 1, "续看应只含看了一半的 E01");
-    assert_eq!(v["Items"][0]["Id"].as_str().unwrap(), ep1_id);
+    // 详情回读用户进度（开播 +1、位置保留、未看完）
+    let v = get_json(&app, &format!("/Users/1/Items/{ep1_id}"), &token).await;
     assert_eq!(
-        v["Items"][0]["UserData"]["PlaybackPositionTicks"],
-        15_i64 * 60 * 10_000_000,
+        v["UserData"]["PlaybackPositionTicks"], progress_ticks,
+        "详情应回读播放位置"
+    );
+    assert_eq!(v["UserData"]["Played"], false, "15 分钟不应标记看完");
+    assert_eq!(v["UserData"]["PlayCount"], 1, "开播上报应递增 play_count");
+
+    // ---- Resume（续看）：同剧只出 anchor 一集；E01 看了一半 → 代表集即 E01 ----
+    let v = get_json(&app, "/Users/1/Items/Resume", &token).await;
+    assert_eq!(v["TotalRecordCount"], 1, "续看应只含看了一半的 E01");
+    let resume = v["Items"].as_array().unwrap();
+    assert_eq!(resume.len(), 1);
+    assert_eq!(resume[0]["Id"].as_str(), Some(ep1_id.as_str()));
+    assert_eq!(resume[0]["Type"], "Episode");
+    assert_eq!(
+        resume[0]["UserData"]["PlaybackPositionTicks"], progress_ticks,
         "续看位置应保留"
     );
+    assert_eq!(resume[0]["UserData"]["Played"], false);
 
-    // ---- NextUp（E01 未完成时应含 E01）----
-    let res = app
-        .clone()
-        .oneshot(auth_get("/Shows/NextUp?UserId=1"))
-        .await
-        .unwrap();
-    let v = json_body(res).await;
-    assert!(
-        v["Items"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|i| i["Id"].as_str() == Some(ep1_id.as_str()))),
+    // ---- NextUp：E01 未看完 → 每剧一条代表集即 E01 ----
+    let v = get_json(&app, "/Shows/NextUp", &token).await;
+    assert_eq!(
+        v["TotalRecordCount"], 1,
+        "未看完的 E01 应是该剧唯一 NextUp 代表集"
+    );
+    assert_eq!(
+        v["Items"][0]["Id"].as_str(),
+        Some(ep1_id.as_str()),
         "未看完的 E01 应出现在 NextUp"
     );
 
-    // ---- NextUp 按 SeriesId 过滤（v-N）：返回该系列所有未看完的后续集 ----
-    let res = app
-        .clone()
-        .oneshot(auth_get(&format!(
-            "/Shows/NextUp?UserId=1&SeriesId={series_id}"
-        )))
-        .await
-        .unwrap();
-    let v = json_body(res).await;
+    // ---- NextUp 按 SeriesId 下钻：当前季从 anchor 起的全部未看完集 ----
+    let v = get_json(&app, &format!("/Shows/NextUp?SeriesId={series_id}"), &token).await;
+    let ids: Vec<String> = v["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["Id"].as_str().unwrap().to_string())
+        .collect();
     assert_eq!(
-        v["TotalRecordCount"], 2,
-        "SeriesId 过滤应返回该系列全部未看完集（E01+E02）"
+        ids,
+        vec![ep1_id.clone(), ep2_id.clone()],
+        "SeriesId 过滤应返回该系列全部未看完集，并按集序升序（E01、E02）"
     );
+    // 合法 i- 前缀但不存在 → 空；裸数字按现行协议视为非法并忽略过滤（退化全量）。
+    let v = get_json(&app, "/Shows/NextUp?SeriesId=i-99999", &token).await;
     assert_eq!(
-        v["Items"][0]["Id"].as_str().unwrap(),
-        ep1_id,
-        "按季/集排序，E01 应排最前"
+        v["TotalRecordCount"], 0,
+        "不存在的 i- 系列不应出现在 NextUp"
     );
-    // 不匹配的 SeriesId 应返回空
-    let res = app
-        .clone()
-        .oneshot(auth_get("/Shows/NextUp?UserId=1&SeriesId=99999"))
-        .await
-        .unwrap();
-    let v = json_body(res).await;
-    assert_eq!(v["TotalRecordCount"], 0, "不存在的系列不应出现在 NextUp");
+    let bare_series = series_id.strip_prefix("i-").unwrap();
+    let v = get_json(
+        &app,
+        &format!("/Shows/NextUp?SeriesId={bare_series}"),
+        &token,
+    )
+    .await;
+    assert_eq!(
+        v["TotalRecordCount"], 1,
+        "裸数字 SeriesId 按现行协议被忽略过滤，退化为全量 NextUp"
+    );
 
-    // ---- 停止播放（E01 看完）----
+    // ---- 停止播放（E01 看完：位置 ≥ 总时长 80%）----
     let stopped = serde_json::json!({
         "ItemId": ep1_id,
         "PositionTicks": 30_i64 * 60 * 10_000_000,
         "RunTimeTicks": 30_i64 * 60 * 10_000_000,
         "PlayedToCompletion": true,
     });
-    let res = app
-        .clone()
-        .oneshot(user_post("/Sessions/Playing/Stopped", stopped, &token))
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    let _ = post_json(
+        &app,
+        "/Sessions/Playing/Stopped",
+        stopped,
+        &token,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
 
-    // E01 已完成：Resume 仍返回 E01（已看完的条目也保留，不跳到下一集）
-    let res = app
-        .clone()
-        .oneshot(user_get("/Users/1/Items/Resume", &token))
-        .await
-        .unwrap();
-    let v = json_body(res).await;
-    assert_eq!(v["TotalRecordCount"], 1, "看完 E01 后续看仍含 E01");
+    // E01 看完 → 同剧代表集顺延第一个未看集 E02（现行 Resume 语义，不保留已完成集）。
+    let v = get_json(&app, "/Users/1/Items/Resume", &token).await;
+    assert_eq!(v["TotalRecordCount"], 1, "看完 E01 后同剧代表集顺延到 E02");
+    let resume = v["Items"].as_array().unwrap();
     assert_eq!(
-        v["Items"][0]["Id"].as_str().unwrap(),
-        ep1_id,
-        "看完的条目本身也返回，不跳下一集"
+        resume[0]["Id"].as_str(),
+        Some(ep2_id.as_str()),
+        "看完的 anchor 顺延到下一未看集 E02，不返回已完成集本身"
+    );
+    assert_eq!(resume[0]["Type"], "Episode");
+    assert_eq!(
+        resume[0]["UserData"]["PlaybackPositionTicks"], 0,
+        "未开播的 E02 从头续看，位置为 0"
     );
 
-    let res = app
-        .clone()
-        .oneshot(auth_get("/Shows/NextUp?UserId=1"))
-        .await
-        .unwrap();
-    let v = json_body(res).await;
-    let next = v["Items"][0]["Id"].as_str().unwrap().to_string();
-    assert_ne!(next, ep1_id, "NextUp 应推进到 E02");
+    // NextUp 同步推进到 E02（全量与 SeriesId 下钻一致）
+    let v = get_json(&app, "/Shows/NextUp", &token).await;
+    assert_eq!(v["TotalRecordCount"], 1);
+    assert_eq!(
+        v["Items"][0]["Id"].as_str(),
+        Some(ep2_id.as_str()),
+        "NextUp 应推进到 E02"
+    );
+    let v = get_json(&app, &format!("/Shows/NextUp?SeriesId={series_id}"), &token).await;
+    assert_eq!(v["TotalRecordCount"], 1);
+    assert_eq!(v["Items"][0]["Id"].as_str(), Some(ep2_id.as_str()));
 
-    // ---- 收藏 ----
-    let res = app
-        .clone()
-        .oneshot(
-            Request::post(format!("/Users/1/FavoriteItems/{movie_id}"))
-                .header("X-Emby-Token", &token)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    let res = app
-        .clone()
-        .oneshot(user_get(&format!("/Users/1/Items/{movie_id}"), &token))
-        .await
-        .unwrap();
-    let v = json_body(res).await;
+    // ---- 收藏：写操作响应回读 + 详情回读 + 收藏过滤列表 ----
+    let v = post_json(
+        &app,
+        &format!("/Users/1/FavoriteItems/{movie_id}"),
+        serde_json::json!({}),
+        &token,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(v["IsFavorite"], true, "收藏端点应回读 IsFavorite=true");
+    assert_eq!(v["Played"], false, "未开播的电影不应被标记已看");
+
+    let v = get_json(&app, &format!("/Users/1/Items/{movie_id}"), &token).await;
     assert_eq!(v["UserData"]["IsFavorite"], true, "收藏应生效");
 
-    // 收藏列表查询：Filters=IsFavorite 应回返该收藏项（防 list_favorites 绑参错位回归）
-    let res = app
-        .clone()
-        .oneshot(user_get("/Users/1/Items?Filters=IsFavorite", &token))
-        .await
-        .unwrap();
-    let v = json_body(res).await;
+    // 收藏列表查询：Filters=IsFavorite 应返回该收藏项（防 list_favorites 绑参错位回归）
+    let v = get_json(&app, "/Users/1/Items?Filters=IsFavorite", &token).await;
     assert_eq!(v["TotalRecordCount"], 1, "收藏列表 total 应为 1");
     assert_eq!(
-        v["Items"][0]["Id"].as_str().unwrap(),
-        movie_id.as_str(),
+        v["Items"].as_array().unwrap().len(),
+        1,
+        "收藏列表应只含 1 项"
+    );
+    assert_eq!(
+        v["Items"][0]["Id"].as_str(),
+        Some(movie_id.as_str()),
         "收藏列表应包含已收藏的电影"
     );
 
     let _ = std::fs::remove_dir_all(std::path::Path::new(&lib).parent().unwrap());
 }
-*/
 
-/*
-/// Movie 粒度进度：进度上报 → Resume 返回 Movie。
-/// 暂注释：依赖被注释掉的 `/Items` 列表路由（重构中），待路由恢复后取消注释。
+/// Movie 粒度进度：真实用户登录上报开播/进度 → 详情与 Resume 回读 Movie 及位置。
+///
+/// 验收路径为 `/Users/1/Items`、`/Users/1/Items/{id}`、`/Users/1/Items/Resume`。
 #[tokio::test]
 async fn movie_progress_resume() {
     let state = test_state().await;
     let lib = sample_library();
-    let importer = Importer::new(state.db.clone());
-    importer.scan(&lib).await.unwrap();
+    Importer::new(state.db.clone()).scan(&lib).await.unwrap();
 
     let app = router(state.clone());
     let token = login_token(&app).await;
 
-    // 找 Movie id
-    let res = app
-        .clone()
-        .oneshot(auth_get("/Items?IncludeItemTypes=Movie"))
-        .await
-        .unwrap();
-    let v = json_body(res).await;
+    // 找 Movie id（列表走 /Users/{uid}/Items，ID 带 i- 前缀）
+    let v = get_json(&app, "/Users/1/Items?IncludeItemTypes=Movie", &token).await;
+    assert_eq!(v["TotalRecordCount"], 1);
     let movie_id = v["Items"][0]["Id"].as_str().unwrap().to_string();
+    item_id_num(&movie_id);
+    assert_eq!(v["Items"][0]["Type"], "Movie");
 
     // 开播（play_count +1，Resume 依据）→ 上报进度
-    let playing = serde_json::json!({ "ItemId": movie_id });
-    let res = app
-        .clone()
-        .oneshot(user_post("/Sessions/Playing", playing, &token))
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    let _ = post_json(
+        &app,
+        "/Sessions/Playing",
+        serde_json::json!({ "ItemId": movie_id }),
+        &token,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    let progress_ticks = 5_i64 * 60 * 10_000_000; // 5 分钟
+    let _ = post_json(
+        &app,
+        "/Sessions/Playing/Progress",
+        serde_json::json!({
+            "ItemId": movie_id,
+            "PositionTicks": progress_ticks,
+        }),
+        &token,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
 
-    let progress = serde_json::json!({
-        "ItemId": movie_id,
-        "PositionTicks": 5_i64 * 60 * 10_000_000,
-    });
-    let res = app
-        .clone()
-        .oneshot(user_post("/Sessions/Playing/Progress", progress, &token))
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::NO_CONTENT);
-
-    let res = app
-        .clone()
-        .oneshot(user_get("/Users/1/Items/Resume", &token))
-        .await
-        .unwrap();
-    let v = json_body(res).await;
-    assert_eq!(v["Items"][0]["Id"].as_str().unwrap(), movie_id);
-    assert_eq!(v["Items"][0]["Type"], "Movie");
+    // 详情回读用户进度
+    let v = get_json(&app, &format!("/Users/1/Items/{movie_id}"), &token).await;
+    assert_eq!(v["Type"], "Movie");
     assert_eq!(
-        v["Items"][0]["UserData"]["PlaybackPositionTicks"],
-        5_i64 * 60 * 10_000_000
+        v["UserData"]["PlaybackPositionTicks"], progress_ticks,
+        "详情应回读电影播放位置"
+    );
+    assert_eq!(v["UserData"]["Played"], false);
+    assert_eq!(v["UserData"]["PlayCount"], 1);
+
+    // Resume（Movie 粒度）：看到一半的电影出现在续看，位置保留
+    let v = get_json(&app, "/Users/1/Items/Resume", &token).await;
+    assert_eq!(v["TotalRecordCount"], 1, "电影看到一半应进入 Resume");
+    let items = v["Items"].as_array().unwrap();
+    assert_eq!(items[0]["Id"].as_str(), Some(movie_id.as_str()));
+    assert_eq!(items[0]["Type"], "Movie");
+    assert_eq!(
+        items[0]["UserData"]["PlaybackPositionTicks"], progress_ticks,
+        "续看位置应保留"
     );
 
     let _ = std::fs::remove_dir_all(std::path::Path::new(&lib).parent().unwrap());
 }
-*/
 
-/*
-/// 非法 ItemId：不存在的数字 → 404；非数字 → 404。
-/// 暂注释：测的是被注释掉的 `/Items/{id}` 详情路由（重构中），路由不存在时
-/// 走 router 兜底 404 失去本意；待路由恢复后取消注释。
+/// 非法 ItemId：详情走现行 `/Users/{uid}/Items/{id}` 协议——合法前缀且存在才 200；
+/// 裸数字（含存在条目的裸 ID）、未知前缀、错误命名空间、合法前缀但不存在 → 404。
+/// PlaybackInfo 同样要求 `i-{id}` 且媒体源存在（不存在/非法 → 404）。
 #[tokio::test]
 async fn invalid_item_ids() {
     let state = test_state().await;
     let lib = sample_library();
     Importer::new(state.db.clone()).scan(&lib).await.unwrap();
     let app = router(state.clone());
+    let token = login_token(&app).await;
 
-    for path in ["/Items/99999", "/Items/99998", "/Items/99997", "/Items/x-1"] {
-        let res = app.clone().oneshot(auth_get(path)).await.unwrap();
-        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path} 应 404");
+    // 先验证有效 i- ID 可 200：证明下面的 404 不是路由缺失或认证失败。
+    let v = get_json(&app, "/Users/1/Items?IncludeItemTypes=Movie", &token).await;
+    let movie_id = v["Items"][0]["Id"].as_str().unwrap().to_string();
+    let bare_movie = item_id_num(&movie_id).to_string();
+    let _ = get_json(&app, &format!("/Users/1/Items/{movie_id}"), &token).await;
+    let _ = get_json(
+        &app,
+        &format!("/Users/1/Items/{movie_id}/PlaybackInfo"),
+        &token,
+    )
+    .await;
+
+    // 详情：裸数字（含真实存在的条目裸 ID）不再兼容；未知/错误前缀与不存在 i- ID 均 404。
+    let invalid_detail_paths = [
+        format!("/Users/1/Items/{bare_movie}"),
+        "/Users/1/Items/99999".to_string(),
+        "/Users/1/Items/x-1".to_string(),
+        "/Users/1/Items/i-abc".to_string(),
+        "/Users/1/Items/i-0".to_string(),
+        "/Users/1/Items/i-99999".to_string(),
+        "/Users/1/Items/i-99998".to_string(),
+        "/Users/1/Items/i-99997".to_string(),
+        "/Users/1/Items/l-1".to_string(),
+        "/Users/1/Items/g-1".to_string(),
+        "/Users/1/Items/s-1".to_string(),
+        "/Users/1/Items/p-999999".to_string(),
+    ];
+    for path in &invalid_detail_paths {
+        let res = app.clone().oneshot(user_get(path, &token)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "GET {path} 应 404");
     }
-    // PlaybackInfo 同理
-    let res = app
-        .clone()
-        .oneshot(auth_get("/Items/99999/PlaybackInfo"))
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    // PlaybackInfo：旧 `/Items/{id}` 路由已移除；现行 `/Items/{id}/PlaybackInfo` 与带 userId 别名
+    // 对裸数字/非法前缀/不存在的 i- ID 均应 404。
+    let invalid_playback_paths = [
+        "/Items/99999/PlaybackInfo".to_string(),
+        "/Items/x-1/PlaybackInfo".to_string(),
+        "/Items/i-99999/PlaybackInfo".to_string(),
+        format!("/Items/{bare_movie}/PlaybackInfo"),
+        format!("/Users/1/Items/{bare_movie}/PlaybackInfo"),
+        "/Users/1/Items/i-99999/PlaybackInfo".to_string(),
+    ];
+    for path in &invalid_playback_paths {
+        let res = app.clone().oneshot(user_get(path, &token)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "GET {path} 应 404");
+    }
 
     let _ = std::fs::remove_dir_all(std::path::Path::new(&lib).parent().unwrap());
 }
-*/
-
 /// People 兼容：`/Users/{uid}/Items/p-{id}` 详情 + `PersonIds` 列表过滤。
 /// 验证 Hills 等客户端 person 主页的两个关键请求：详情非 404、列表按人过滤。
 #[tokio::test]
