@@ -1,10 +1,13 @@
-//! 本地媒体源缺失检测与宽限期清理。
+//! 媒体源缺失检测与宽限期清理。
 //!
-//! 只检查 `protocol='file'` 且归属指定媒体库的 `media_source`：
-//! - 源路径经 [`emrs_core::playback::local_file_path`] 解释，必须绝对且不含 `..`；
+//! 只检查归属指定媒体库、协议为已知值（`file` / `url` / `strm`）的 `media_source`：
+//! - 有 `origin_path` 的新源只按来源文件（本地视频或 `.strm` 本身）判断，不检查目标或
+//!   远端地址、不请求网络；无 `origin_path` 的旧库只剩本地普通文件回退 `path`，旧 `.strm`
+//!   一律保留；
+//! - 参与检查的本地路径经 [`emrs_core::playback::local_file_path`] 解释，必须绝对且不含 `..`；
 //! - 用 `Path::starts_with` 按路径组件匹配该库最长的已注册挂载根，不做字符串 LIKE；
 //! - 按 id 游标分页并逐页检查；内存只保留每个挂载点的一个可读常规文件见证与缺失候选；
-//! - 只把 `NotFound` 当作缺失候选；其它 IO 错误、未匹配路径与旧 `.strm` 一律保留；
+//! - 只把 `NotFound` 当作缺失候选；其它 IO 错误与未匹配路径一律保留；
 //! - 每个挂载点独立判定健康：根不可读，或挂载点内没有可读常规文件作见证时，
 //!   不清理该挂载点下的任何源；
 //! - 缺失只在内存里跟踪首次缺失时间与确认次数，至少两次独立检查且超过宽限期后，
@@ -105,7 +108,12 @@ fn same_source(left: &CleanupSource, right: &CleanupSource) -> bool {
         && left.library_id == right.library_id
         && left.uuid == right.uuid
         && left.path == right.path
+        && left.remote_path == right.remote_path
         && left.name == right.name
+        && left.protocol == right.protocol
+        && left.origin_path == right.origin_path
+        && left.origin_mtime_ns == right.origin_mtime_ns
+        && left.origin_size == right.origin_size
 }
 
 /// 把存储路径解释成可检查的本地路径；空值、相对路径、未解析的远端 URL 与含 `..`
@@ -123,12 +131,29 @@ fn local_source_path(raw: &str) -> Option<PathBuf> {
     Some(path.to_path_buf())
 }
 
-/// 旧 `.strm` 源尚无来源文件位置可核对，一律保留（只按名称后缀识别）。
+/// 按名称后缀识别 `.strm` 源；仅用于无 `origin_path` 的旧库行保护。
 fn is_strm_source(source: &CleanupSource) -> bool {
     Path::new(&source.name)
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"))
+}
+
+/// 选取清理时需在本地核对存在性的路径。
+///
+/// 有 `origin_path` 的新源只核对来源文件（本地视频或 `.strm` 本身），绝不检查目标或
+/// 远端 URL；无来源记录的旧库行中，只有本地普通文件回退到 `path`，旧 `.strm` 保留。
+fn cleanup_path(source: &CleanupSource) -> Option<PathBuf> {
+    if !matches!(source.protocol.as_str(), "file" | "url" | "strm") {
+        return None;
+    }
+    if let Some(origin) = source.origin_path.as_deref() {
+        return local_source_path(origin);
+    }
+    if source.protocol != "file" || is_strm_source(source) {
+        return None;
+    }
+    source.path.as_deref().and_then(local_source_path)
 }
 
 /// 在库的注册根中按路径组件取最长匹配；`Path::starts_with` 不会把 `/lib2` 当成 `/lib`。
@@ -209,11 +234,7 @@ pub(crate) async fn sweep_library(
         };
         let full_page = page.len() as i64 == SOURCE_PAGE;
         for source in page {
-            if is_strm_source(&source) {
-                tracker.forget(source.id);
-                continue;
-            }
-            let Some(path) = local_source_path(&source.path) else {
+            let Some(path) = cleanup_path(&source) else {
                 tracker.forget(source.id);
                 continue;
             };
@@ -289,8 +310,7 @@ pub(crate) async fn sweep_library(
                 info!(
                     library_id,
                     media_source_id = source.id,
-                    path = %source.path,
-                    "已清理确认缺失的本地媒体源"
+                    "已清理确认缺失的媒体源"
                 );
             }
             tracker.forget(source.id);

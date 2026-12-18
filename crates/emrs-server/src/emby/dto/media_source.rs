@@ -1,7 +1,8 @@
 //! MediaSource / MediaStream 成型：MediaSourceRow + ffprobe 流信息 → Emby JSON。
 //!
-//! 需要 DB 的媒体源成型（`attach_media_sources` 在 `item` 模块，此处只提供
-//! [`media_sources_json`] 与流成型辅助）；`DirectStreamUrl` 恒为签名短票据 `/s/{ticket}`。
+//! 需要 DB 的媒体源成型（`attach_media_sources` 在 `item` 模块，此处提供
+//! [`media_sources_json`]、多源组装 [`media_sources_json_all`] 与流成型辅助）；
+//! `DirectStreamUrl` 恒为签名短票据 `/s/{ticket}`。
 
 use serde::Serialize;
 
@@ -299,6 +300,23 @@ pub async fn media_sources_json(
         item_id: item_id(media.item_id),
         chapters,
     }])
+}
+
+/// 按 `ItemsStore::list_media_sources` 的稳定顺序（`media_source.id` 升序）组装一个 item 的
+/// 全部 MediaSources：全列表首源为 `Default`，其余为 `Grouping`；空切片返回空列表。
+///
+/// item 详情与 PlaybackInfo 共用本函数，保证两处的来源集合、顺序与默认版本标识一致。
+pub async fn media_sources_json_all(
+    db: &Db,
+    signing_key: Option<&str>,
+    user_id: i64,
+    sources: &[MediaSourceRow],
+) -> anyhow::Result<Vec<MediaSourceDto>> {
+    let mut out = Vec::with_capacity(sources.len());
+    for (index, media) in sources.iter().enumerate() {
+        out.extend(media_sources_json(db, signing_key, user_id, media, index == 0).await?);
+    }
+    Ok(out)
 }
 
 /// 从 MediaStreams JSON 提取：Bitrate（首视频流）、DefaultAudioStreamIndex（首音频流）、

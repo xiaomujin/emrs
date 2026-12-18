@@ -3,9 +3,9 @@
 //! 关键约定：
 //! - **任何池创建前必须调用 `sqlx::any::install_default_drivers()`**（[`Db::connect`] 内已做）
 //! - 迁移按方言分仓：`migrations/{sqlite|mysql|postgres}/`，版本文件成对
-//!   `<版本>_<名称>.up.sql` / `.down.sql`（6 个迁移按功能分类：auth_user /
-//!   library / item / media / user_data / system，覆盖 20 张业务表；即清理后的最终形态，
-//!   旧库不兼容，需重建）。迁移 SQL 由 `sqlx::migrate!` **编译期内嵌**进二进制，
+//!   `<版本>_<名称>.up.sql` / `.down.sql`（7 个迁移：auth_user / library / item / media /
+//!   user_data / system / media_identity，覆盖 20 张业务表；0007 为媒体来源字段与库内
+//!   作品标识的增量迁移）。迁移 SQL 由 `sqlx::migrate!` **编译期内嵌**进二进制，
 //!   运行时不依赖源码目录（见 [`Dialect::migrator`]）
 //! - JSON 类列在 Any 驱动下一律按 TEXT 读写，serde 反序列化在应用层完成
 //! - PG/MySQL 分区表迁移后自动创建当月/下月分区（[`Db::ensure_partitions`]）
@@ -272,6 +272,13 @@ mod tests {
                     .iter()
                     .map(|x| (x.version, &x.description))
                     .collect::<Vec<_>>()
+            );
+            assert!(
+                m.migrations.iter().any(|mig| mig.version == 7
+                    && mig.migration_type == sqlx::migrate::MigrationType::ReversibleUp
+                    && mig.sql.contains("origin_path")),
+                "{:?} 缺少已内嵌的 0007_media_identity",
+                d
             );
         }
     }

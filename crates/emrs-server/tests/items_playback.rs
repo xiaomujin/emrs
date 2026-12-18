@@ -688,6 +688,213 @@ async fn invalid_item_ids() {
 
     let _ = std::fs::remove_dir_all(std::path::Path::new(&lib).parent().unwrap());
 }
+/// 多版本详情与 PlaybackInfo：真实 STRM 扫描重扫后，在 SQLite 夹具补种同一影片的本地第二版本。
+///
+/// 两接口须按稳定顺序返回全部来源（首源 `Default`、其余 `Grouping`），单源与不存在条目的
+/// 语义保持兼容，每个来源的 `DirectStreamUrl` 应可独立取流；远端 STRM 仅断言重定向，不发外网请求。
+#[tokio::test]
+async fn detail_and_playback_info_share_movie_versions() {
+    let state = test_state().await;
+    let lib = sample_library();
+    let importer = Importer::new(state.db.clone());
+    importer.scan(&lib).await.unwrap();
+    let app = router(state.clone());
+    let token = login_token(&app).await;
+
+    // 单源真实 STRM 入库并重扫：详情与 PlaybackInfo 仍应返回同一唯一来源，重扫不换 uuid。
+    let movies = get_json(&app, "/Users/1/Items?IncludeItemTypes=Movie", &token).await;
+    assert_eq!(movies["TotalRecordCount"], 1, "样片库应导入 1 部独立电影");
+    assert_eq!(movies["Items"][0]["Name"], "Big Buck Bunny");
+    let item_id = movies["Items"][0]["Id"].as_str().unwrap().to_string();
+    let numeric_id = item_id_num(&item_id);
+    let before = get_json(&app, &format!("/Items/{item_id}/PlaybackInfo"), &token).await;
+    let first_uuid = before["MediaSources"][0]["Id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let first_name = before["MediaSources"][0]["Name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    importer.scan(&lib).await.unwrap();
+    let single_detail = get_json(&app, &format!("/Users/1/Items/{item_id}"), &token).await;
+    let single_playback = get_json(&app, &format!("/Items/{item_id}/PlaybackInfo"), &token).await;
+    for (label, sources) in [
+        ("详情", &single_detail["MediaSources"]),
+        ("PlaybackInfo", &single_playback["MediaSources"]),
+    ] {
+        let sources = sources.as_array().unwrap();
+        assert_eq!(sources.len(), 1, "重扫后单源{label}应仍只有 1 个来源");
+        assert_eq!(
+            sources[0]["Id"].as_str(),
+            Some(first_uuid.as_str()),
+            "重扫后{label}应保留首源 uuid"
+        );
+        assert_eq!(sources[0]["Type"], "Default", "单源应保持 Default");
+    }
+    assert_eq!(
+        single_playback["PlaySessionId"].as_str(),
+        Some(first_uuid.as_str())
+    );
+
+    // 夹具构造“已存在多源数据库”：同一影片追加真实本地 10 字节文件的第二来源。
+    let local_dir = emrs_infra::test_support::temp_dir("items-versions");
+    let local_file = local_dir.join("big-buck-bunny-1080p.mp4");
+    std::fs::create_dir_all(&local_dir).unwrap();
+    std::fs::write(&local_file, b"0123456789").unwrap();
+    let local_path = local_file.to_string_lossy().replace('\\', "/");
+    let second_uuid = "00000000-0000-4000-8000-000000000017";
+    let second_name = "Big Buck Bunny (2008) 1080p.mp4";
+    sqlx::query(
+        "INSERT INTO media_source (uuid, item_id, name, status, protocol, path, container, \
+         file_size, file_duration, metadata, chapters, created_at, updated_at) \
+         VALUES (?, ?, ?, 'ok', 'file', ?, 'mp4', 10, 10, '[]', '[]', ?, ?)",
+    )
+    .bind(second_uuid)
+    .bind(numeric_id as i64)
+    .bind(second_name)
+    .bind(&local_path)
+    .bind("2026-01-01T00:00:00.0000000Z")
+    .bind("2026-01-01T00:00:00.0000000Z")
+    .execute(state.db.pool())
+    .await
+    .unwrap();
+
+    let playback = get_json(&app, &format!("/Items/{item_id}/PlaybackInfo"), &token).await;
+    let playback_sources = playback["MediaSources"]
+        .as_array()
+        .expect("PlaybackInfo 应返回 MediaSources 数组");
+    assert_eq!(
+        playback_sources.len(),
+        2,
+        "PlaybackInfo 应返回同一影片的两个来源"
+    );
+    let detail = get_json(&app, &format!("/Users/1/Items/{item_id}"), &token).await;
+    let detail_sources = detail["MediaSources"]
+        .as_array()
+        .expect("多源详情应返回 MediaSources 数组");
+    assert_eq!(
+        detail_sources.len(),
+        2,
+        "详情应与 PlaybackInfo 对齐返回两个来源"
+    );
+
+    for (label, sources) in [("PlaybackInfo", playback_sources), ("详情", detail_sources)] {
+        let ids: Vec<&str> = sources.iter().map(|s| s["Id"].as_str().unwrap()).collect();
+        assert_eq!(
+            ids,
+            vec![first_uuid.as_str(), second_uuid],
+            "{label} 应按稳定的来源顺序返回全部版本"
+        );
+        let types: Vec<&str> = sources
+            .iter()
+            .map(|s| s["Type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            types,
+            vec!["Default", "Grouping"],
+            "{label} 全列表首源 Default，其余 Grouping"
+        );
+        assert_eq!(
+            sources[0]["Name"].as_str(),
+            Some(first_name.as_str()),
+            "{label} 首源应为原 STRM 来源"
+        );
+        assert_eq!(
+            sources[1]["Name"].as_str(),
+            Some(second_name),
+            "{label} 第二源应为补种的本地版本"
+        );
+        assert_eq!(
+            sources[1]["Path"].as_str(),
+            Some(local_path.as_str()),
+            "{label} 第二源应指向真实本地文件"
+        );
+        for source in sources {
+            assert_eq!(
+                source["ItemId"].as_str(),
+                Some(item_id.as_str()),
+                "{label} 每个来源的 ItemId 应指向同一影片"
+            );
+            assert!(
+                source["DirectStreamUrl"]
+                    .as_str()
+                    .is_some_and(|url| url.starts_with("/s/")),
+                "{label} 每个来源都应带短票据 DirectStreamUrl"
+            );
+        }
+    }
+    assert_eq!(
+        playback["PlaySessionId"].as_str(),
+        Some(first_uuid.as_str()),
+        "多源 PlaySessionId 仍取首源 uuid"
+    );
+
+    // 除各自短票据外，详情与 PlaybackInfo 的媒体源结构应完全一致。
+    let stable = |sources: &[Value]| -> Vec<Value> {
+        sources
+            .iter()
+            .map(|source| {
+                let mut source = source.clone();
+                source.as_object_mut().unwrap().remove("DirectStreamUrl");
+                source
+            })
+            .collect()
+    };
+    assert_eq!(
+        stable(detail_sources),
+        stable(playback_sources),
+        "详情与 PlaybackInfo 应返回同一组媒体源"
+    );
+
+    // 每个来源的票据都应独立可用：STRM 首源 307 到直链（不跟随、不联网），本地第二源 200 返回真实字节。
+    for sources in [playback_sources, detail_sources] {
+        for source in sources {
+            let ticket_url = source["DirectStreamUrl"].as_str().unwrap();
+            let res = app
+                .clone()
+                .oneshot(Request::get(ticket_url).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            if source["Id"].as_str() == Some(first_uuid.as_str()) {
+                assert_eq!(
+                    res.status(),
+                    StatusCode::TEMPORARY_REDIRECT,
+                    "STRM 首源票据应 307"
+                );
+                assert_eq!(
+                    res.headers().get("location").unwrap(),
+                    "https://cdn.example.com/bbb-2008.mp4"
+                );
+            } else {
+                assert_eq!(source["Id"].as_str(), Some(second_uuid));
+                assert_eq!(res.status(), StatusCode::OK, "本地第二源票据应 200 直出");
+                let body = res.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(body.to_vec(), b"0123456789", "本地第二源应返回真实 10 字节");
+            }
+        }
+    }
+
+    // 错误语义：没有媒体源的 item 上 PlaybackInfo 仍应 404。
+    let missing = numeric_id + 100_000;
+    let res = app
+        .clone()
+        .oneshot(user_get(
+            &format!("/Items/i-{missing}/PlaybackInfo"),
+            &token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        StatusCode::NOT_FOUND,
+        "无来源 PlaybackInfo 应保持 404"
+    );
+
+    let _ = std::fs::remove_dir_all(&local_dir);
+    let _ = std::fs::remove_dir_all(std::path::Path::new(&lib).parent().unwrap());
+}
+
 /// People 兼容：`/Users/{uid}/Items/p-{id}` 详情 + `PersonIds` 列表过滤。
 /// 验证 Hills 等客户端 person 主页的两个关键请求：详情非 404、列表按人过滤。
 #[tokio::test]

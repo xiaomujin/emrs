@@ -56,8 +56,13 @@ fn snap(id: i64, item: i64, lib: i64) -> CleanupSource {
         item_id: item,
         library_id: lib,
         uuid: format!("u{id}"),
-        path: format!("/media/f{id}.mkv"),
+        path: Some(format!("/media/f{id}.mkv")),
+        remote_path: None,
         name: format!("f{id}.mkv"),
+        protocol: "file".to_string(),
+        origin_path: None,
+        origin_mtime_ns: None,
+        origin_size: None,
     }
 }
 
@@ -193,7 +198,7 @@ fn assert_err(err: impl std::fmt::Display, label: &str) {
 fn ids(rows: &[CleanupSource]) -> Vec<i64> {
     rows.iter().map(|s| s.id).collect()
 }
-/// 1. 游标分页只返回本库、file、path 非空且条目仍存在的源，字段与快照一致。
+/// 1. 游标分页只返回本库、已知协议且有来源/旧本地路径的源，字段与快照一致。
 #[tokio::test]
 async fn list_local_sources_paginates_by_id_within_library_file_sources() {
     let db = setup().await;
@@ -211,7 +216,7 @@ async fn list_local_sources_paginates_by_id_within_library_file_sources() {
     assert_eq!(ids(&p1), vec![11, 12]);
     assert_eq!((p1[0].item_id, p1[0].library_id), (101, 1));
     assert_eq!(p1[0].uuid, "u11");
-    assert_eq!(p1[0].path, "/media/f11.mkv");
+    assert_eq!(p1[0].path.as_deref(), Some("/media/f11.mkv"));
     assert_eq!(p1[0].name, "f11.mkv");
     let got = ids(&list_local_sources(&db, 1, 12, 2).await.unwrap());
     assert_eq!(got, vec![17]);
@@ -249,21 +254,40 @@ async fn removing_first_source_keeps_item_and_last_source_finishes_cleanup() {
     assert_eq!(count(&db, people, 1).await, 1, "people 图片不得误删");
     assert!(!remove_if_unchanged(&db, &s2).await.unwrap());
 }
-/// 3. 快照后 path/name/uuid/item_id/protocol/library/is_virtual/type 任一变化都拒绝且零副作用。
+/// 3. 快照后目标/来源/指纹/名称/身份/协议/归属/条目类型任一变化都拒绝且零副作用。
 #[tokio::test]
 async fn stale_snapshot_never_deletes_changed_or_moved_source() {
     for case in [
-        "path", "name", "uuid", "item", "protocol", "library", "virtual", "type",
+        "path",
+        "remote_path",
+        "origin_path",
+        "origin_mtime_ns",
+        "origin_size",
+        "name",
+        "uuid",
+        "item",
+        "protocol",
+        "library",
+        "virtual",
+        "type",
     ] {
         let db = setup().await;
         let s = single(&db).await;
         item(&db, 2, "movie", 1, None, false).await; // "item" 用例把源挪到别的条目
         let sql = match case {
             "path" => "UPDATE media_source SET path = '/media/moved.mkv' WHERE id = 10",
+            "remote_path" => {
+                "UPDATE media_source SET remote_path = 'https://example.invalid/moved.mkv' WHERE id = 10"
+            }
+            "origin_path" => {
+                "UPDATE media_source SET origin_path = '/media/new.strm' WHERE id = 10"
+            }
+            "origin_mtime_ns" => "UPDATE media_source SET origin_mtime_ns = 123 WHERE id = 10",
+            "origin_size" => "UPDATE media_source SET origin_size = 456 WHERE id = 10",
             "name" => "UPDATE media_source SET name = 'renamed.mkv' WHERE id = 10",
             "uuid" => "UPDATE media_source SET uuid = 'u-replaced' WHERE id = 10",
             "item" => "UPDATE media_source SET item_id = 2 WHERE id = 10",
-            "protocol" => "UPDATE media_source SET protocol = 'http' WHERE id = 10",
+            "protocol" => "UPDATE media_source SET protocol = 'url' WHERE id = 10",
             "library" => "UPDATE item SET library_id = 2 WHERE id = 1",
             "virtual" => "UPDATE item SET is_virtual = 1 WHERE id = 1",
             "type" => "UPDATE item SET type = 'series' WHERE id = 1",

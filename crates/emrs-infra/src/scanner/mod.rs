@@ -25,6 +25,8 @@ use crate::nfo;
 use crate::probe;
 use crate::stores::StreamInfo;
 use crate::stores::image_store;
+use crate::stores::insert;
+use crate::stores::scan_source_store;
 use crate::strm::parse_strm;
 mod scrape;
 
@@ -353,24 +355,24 @@ impl Scanner {
         let strm_dir = strm_path.parent().unwrap();
         let parsed = parse_strm(&content, strm_dir)?;
 
-        // 多信号分类：文件名 SxxExx / 季目录 → 剧集
-        let is_episode = self.classify_media(strm_path);
-
-        // 文件名（不含扩展名）
+        // 文件名（不含扩展名）解析一次，分类与后续识别共用，避免反复拆扩展名。
         let file_stem = strm_path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("unknown")
             .to_string();
-
-        // 去掉 .strm 后缀（如果 file_stem 以 .strm 结尾，可能有多层扩展名）
         let display_name = file_stem.trim_end_matches(".strm").to_string();
+        let pn = filename::parse_filename(&display_name);
+        // 来源是实际扫描到的 .strm 文件；播放目标是其内容解析出的路径/URL。
+        let origin = source_origin(strm_path).await?;
 
-        if is_episode {
+        if is_episode_media(strm_path, &pn) {
             self.process_episode(
                 strm_path,
                 library_id,
                 &display_name,
+                &pn,
+                &origin,
                 &parsed,
                 &MediaMeta::default(),
                 nfo_files,
@@ -383,6 +385,8 @@ impl Scanner {
                 strm_path,
                 library_id,
                 &display_name,
+                &pn,
+                &origin,
                 &parsed,
                 &MediaMeta::default(),
                 nfo_files,
@@ -404,45 +408,38 @@ impl Scanner {
         subtitle_files: &[PathBuf],
         stats: &mut ScanStats,
     ) -> Result<()> {
-        // 元数据：扫描期只取廉价事实（大小 / 扩展名推容器），时长与流信息
-        // 由 Probe 阶段异步回填（本阶段不跑 ffprobe，保证目录遍历不被阻塞）。
-        let file_size = tokio::fs::metadata(video_path)
-            .await
-            .map(|m| m.len() as i64)
-            .ok();
+        // 来源 = 实际视频文件本身（规范路径 + 指纹）；播放目标 path 与来源路径相同。
+        let origin = source_origin(video_path).await?;
         let container = video_path
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
             .and_then(|e| probe::container_for(&e))
             .map(String::from);
-
-        // 归一化为 forward-slash 绝对路径（对齐 scan_path 的 path_str）
-        let abs = std::fs::canonicalize(video_path).unwrap_or_else(|_| video_path.to_path_buf());
-        let path_url = normalize_canonical_path(&abs);
-
         let parsed = crate::strm::StrmPath {
             path_type: "local".to_string(),
-            path_url,
+            path_url: origin.path.clone(),
         };
         let meta = MediaMeta {
-            file_size,
+            file_size: origin.size,
             container,
             ..Default::default()
         };
-
         let file_stem = video_path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("unknown")
             .to_string();
         let display_name = file_stem.trim_end_matches(".strm").to_string();
+        let pn = filename::parse_filename(&display_name);
 
-        if self.classify_media(video_path) {
+        if is_episode_media(video_path, &pn) {
             self.process_episode(
                 video_path,
                 library_id,
                 &display_name,
+                &pn,
+                &origin,
                 &parsed,
                 &meta,
                 nfo_files,
@@ -455,6 +452,8 @@ impl Scanner {
                 video_path,
                 library_id,
                 &display_name,
+                &pn,
+                &origin,
                 &parsed,
                 &meta,
                 nfo_files,
@@ -466,32 +465,15 @@ impl Scanner {
         Ok(())
     }
 
-    /// 多信号媒体类型分类：文件名含明确的季/集标记（SxxExx / E01 / 第X集）或
-    /// 父目录为季目录 → 视为剧集；否则视为电影。
-    fn classify_media(&self, path: &Path) -> bool {
-        // 信号 1：文件名强剧集标记
-        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-            let parsed = filename::parse_filename(stem);
-            if parsed.episode > 0 {
-                return true;
-            }
-        }
-        // 信号 2：父目录为季目录（Season N / S\d+）
-        if let Some(parent) = path.parent()
-            && let Some(dir_name) = parent.file_name().and_then(|n| n.to_str())
-        {
-            return filename::parse_season_folder(dir_name) >= 0;
-        }
-        false
-    }
-
-    /// 处理 Movie 类型 STRM。
+    /// 处理电影（本地视频或 STRM）：来源优先、同库 provider、同目录片名+年份依次复用。
     #[allow(clippy::too_many_arguments)]
     async fn process_movie(
         &self,
         strm_path: &Path,
         library_id: i64,
         title: &str,
+        pn: &filename::ParsedName,
+        origin: &scan_source_store::SourceOrigin,
         parsed: &crate::strm::StrmPath,
         meta: &MediaMeta,
         nfo_files: &[PathBuf],
@@ -499,10 +481,6 @@ impl Scanner {
         stats: &mut ScanStats,
     ) -> Result<()> {
         let now = emrs_core::emby::format_time_now();
-        let uuid = uuid::Uuid::new_v4().to_string();
-
-        // 解析文件名，获取年份/provider ID
-        let pn = filename::parse_filename(title);
 
         // 查找同 stem NFO
         let stem = strm_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
@@ -512,29 +490,64 @@ impl Scanner {
             .and_then(|p| nfo::read_nfo(p));
 
         // 决定标题：NFO 标题 > 文件名（已去 provider 标签）
-        let final_title = nfo
+        let raw_title = nfo
             .as_ref()
             .and_then(|n| n.title.as_deref())
-            .unwrap_or(&pn.title)
-            .to_string();
-        let final_title = if final_title.is_empty() {
+            .unwrap_or(&pn.title);
+        let final_title = if raw_title.is_empty() {
             title.to_string()
         } else {
-            final_title
+            raw_title.to_string()
+        };
+        // 识别键：NFO 优先，其次文件名 provider 与年份。
+        let identity = scan_source_store::MovieIdentity {
+            title: final_title.clone(),
+            year: nfo.as_ref().and_then(|n| n.year).or(pn.year),
+            tmdb_id: first_non_empty(
+                nfo.as_ref().and_then(|n| n.tmdb_id.as_deref()),
+                pn.tmdb_id.as_deref(),
+            ),
+            imdb_id: first_non_empty(
+                nfo.as_ref().and_then(|n| n.imdb_id.as_deref()),
+                pn.imdb_id.as_deref(),
+            ),
+            tvdb_id: first_non_empty(
+                nfo.as_ref().and_then(|n| n.tvdb_id.as_deref()),
+                pn.tvdb_id.as_deref(),
+            ),
         };
 
-        // 先复用/创建 item(type=movie)。重扫以文件物理路径为锚复用已有条目,
-        // 避免 title 被刮削改写后按标题失配 → 同一文件重复入库。
-        let item_id = match self
-            .find_movie_item_by_path(library_id, &parsed.path_url)
-            .await?
-        {
-            Some(id) => id,
+        // 复用顺序：本库来源 origin_path（含旧目标回退）→ 同库有效 provider → 同目录片名+年份。
+        let matched = self
+            .find_existing_source(library_id, origin, parsed)
+            .await?;
+        let origin_dir = origin
+            .path
+            .rsplit_once('/')
+            .map_or(origin.path.as_str(), |(dir, _)| dir);
+        let item_id = match matched.as_ref() {
+            Some(src) => src.item_id,
             None => {
-                self.upsert_item(library_id, "movie", None, &final_title, None, None)
+                match scan_source_store::find_movie_by_provider(&self.db, library_id, &identity)
                     .await?
+                {
+                    Some(id) => id,
+                    None => match scan_source_store::find_movie_by_dir_title_year(
+                        &self.db, library_id, origin_dir, pn, &identity,
+                    )
+                    .await?
+                    {
+                        Some(id) => id,
+                        None => {
+                            scan_source_store::insert_movie(&self.db, library_id, &identity, &now)
+                                .await?
+                        }
+                    },
+                }
             }
         };
+        // 只补缺失的 provider/年份；不覆盖已有 NFO/刮削值。
+        scan_source_store::fill_movie_identity(&self.db, item_id, &identity).await?;
 
         // NFO 元数据优先写入（高于 TMDB 刮削结果；NFO 已有的 id 不再覆盖）
         if let Some(ref nfo) = nfo {
@@ -556,17 +569,13 @@ impl Scanner {
             .await;
         }
 
-        // TMDB 刮削不在扫描期执行（元数据分离）：item 已带 scrape_status='pending'，
-        // 由 Scrape 阶段后台消费；NFO 的 tmdb_id 已经 update_item_meta 写入，
-        // Scrape 会走按 ID 快路径。
-
-        // 落 media_source：同路径重复文件保留旧行不 churn，否则替换该条目既有源。
+        // 落 media_source：同源保留或原地刷新，新版本/新来源追加，绝不按 item_id 删除旧源。
         let name = strm_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("unknown");
         let (media_source_id, reused) = self
-            .upsert_media_source(item_id, name, parsed, meta, &now, &uuid)
+            .save_source(item_id, name, parsed, origin, meta, &now, matched)
             .await?;
 
         // 外挂附件：字幕（内嵌流已存 media_source.metadata，不再写 external_subtitle）。
@@ -583,7 +592,7 @@ impl Scanner {
             info!(title = %final_title, "跳过重复电影源（保留既有 media_source）");
             stats.skipped += 1;
         } else {
-            info!(title = %final_title, uuid, "导入电影");
+            info!(title = %final_title, media_source_id, "导入电影");
             stats.movies += 1;
             stats.media += 1;
         }
@@ -598,6 +607,8 @@ impl Scanner {
         strm_path: &Path,
         library_id: i64,
         title: &str,
+        pn: &filename::ParsedName,
+        origin: &scan_source_store::SourceOrigin,
         parsed: &crate::strm::StrmPath,
         meta: &MediaMeta,
         nfo_files: &[PathBuf],
@@ -605,10 +616,6 @@ impl Scanner {
         stats: &mut ScanStats,
     ) -> Result<()> {
         let now = emrs_core::emby::format_time_now();
-        let uuid = uuid::Uuid::new_v4().to_string();
-
-        // 解析文件名获取集号、季号、标题
-        let pn = filename::parse_filename(title);
 
         // 解析目录结构：../Series Name/Season NN/Episode.strm
         // 或扁平结构：../Series Name/Series Name S2E01.mkv
@@ -777,13 +784,16 @@ impl Scanner {
             .await;
         }
 
-        // 4. 落 media_source：同路径重复文件保留旧行不 churn，否则替换该条目既有源。
+        // 4. 落 media_source：同源保留/原地刷新，同集不同来源追加并存，不删旧源。
         let name = strm_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("unknown");
+        let matched = self
+            .find_existing_source(library_id, origin, parsed)
+            .await?;
         let (media_source_id, reused) = self
-            .upsert_media_source(episode_item_id, name, parsed, meta, &now, &uuid)
+            .save_source(episode_item_id, name, parsed, origin, meta, &now, matched)
             .await?;
 
         // 外挂附件：字幕（内嵌流已存 media_source.metadata，不再写 external_subtitle）。
@@ -803,7 +813,10 @@ impl Scanner {
             );
             stats.skipped += 1;
         } else {
-            info!(series_name, season_number, episode_number, uuid, "导入剧集");
+            info!(
+                series_name,
+                season_number, episode_number, media_source_id, "导入剧集"
+            );
             if stats.series == 0 {
                 stats.series += 1;
             }
@@ -909,49 +922,30 @@ impl Scanner {
             }
             Ok(id)
         } else {
-            sqlx::query(
+            let id = insert::insert_returning_id(
+                self.db.pool(),
+                self.db.dialect(),
+                "INSERT INTO item (type, parent_id, library_id, scrape_status, title, \
+                 season_number, episode_number, created_at, updated_at) \
+                 VALUES ($1, $2, $3, 'pending', $4, $5, $6, $7, $8) RETURNING id",
                 "INSERT INTO item (type, parent_id, library_id, scrape_status, title, \
                  season_number, episode_number, created_at, updated_at) \
                  VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?)",
+                |q| {
+                    q.bind(item_type)
+                        .bind(parent_id)
+                        .bind(library_id)
+                        .bind(title)
+                        .bind(season_number)
+                        .bind(episode_number)
+                        .bind(&now)
+                        .bind(&now)
+                },
             )
-            .bind(item_type)
-            .bind(parent_id)
-            .bind(library_id)
-            .bind(title)
-            .bind(season_number)
-            .bind(episode_number)
-            .bind(&now)
-            .bind(&now)
-            .execute(self.db.pool())
-            .await?;
-
-            let id = sqlx::query_scalar::<_, i64>("SELECT id FROM item ORDER BY id DESC LIMIT 1")
-                .fetch_one(self.db.pool())
-                .await?;
+            .await
+            .context("插入 item 失败")?;
             Ok(id)
         }
-    }
-
-    /// 重扫去重锚点:按媒体文件物理路径查已存在的 movie 条目。
-    ///
-    /// `item.title` 会被 Scrape 改写为 TMDB 标题,不能作跨扫描的稳定身份;
-    /// `media_source.path`(本地)/`remote_path`(strm/直链)存的是文件路径,
-    /// 同库同文件重扫必然命中,故以它为复用锚。命中返回其 item_id,
-    /// 未命中(首次扫描该文件)返回 None,调用方回退到按 title 的 upsert。
-    async fn find_movie_item_by_path(&self, library_id: i64, path: &str) -> Result<Option<i64>> {
-        let id = sqlx::query_scalar::<_, i64>(
-            "SELECT i.id FROM item i \
-             JOIN media_source ms ON ms.item_id = i.id \
-             WHERE i.library_id = ? AND i.type = 'movie' \
-               AND (ms.path = ? OR ms.remote_path = ?) \
-             ORDER BY i.id LIMIT 1",
-        )
-        .bind(library_id)
-        .bind(path)
-        .bind(path)
-        .fetch_optional(self.db.pool())
-        .await?;
-        Ok(id)
     }
 
     /// 创建或获取 series 条目,以剧集磁盘目录 `source_dir` 为稳定身份锚。
@@ -1001,20 +995,25 @@ impl Scanner {
             return Ok(id);
         }
 
-        sqlx::query(
-            "INSERT INTO item (type, parent_id, library_id, scrape_status, title, source_dir, created_at, updated_at) \
+        let id = insert::insert_returning_id(
+            self.db.pool(),
+            self.db.dialect(),
+            "INSERT INTO item (type, parent_id, library_id, scrape_status, title, \
+             source_dir, created_at, updated_at) \
+             VALUES ('series', NULL, $1, 'pending', $2, $3, $4, $5) RETURNING id",
+            "INSERT INTO item (type, parent_id, library_id, scrape_status, title, \
+             source_dir, created_at, updated_at) \
              VALUES ('series', NULL, ?, 'pending', ?, ?, ?, ?)",
+            |q| {
+                q.bind(library_id)
+                    .bind(series_name)
+                    .bind(series_dir)
+                    .bind(&now)
+                    .bind(&now)
+            },
         )
-        .bind(library_id)
-        .bind(series_name)
-        .bind(series_dir)
-        .bind(&now)
-        .bind(&now)
-        .execute(self.db.pool())
-        .await?;
-        let id = sqlx::query_scalar::<_, i64>("SELECT id FROM item ORDER BY id DESC LIMIT 1")
-            .fetch_one(self.db.pool())
-            .await?;
+        .await
+        .context("插入 series item 失败")?;
         Ok(id)
     }
 
@@ -1089,96 +1088,77 @@ impl Scanner {
         }
     }
 
-    /// 按 media_source.uuid 查 media_source.id。
-    async fn media_source_id_by_uuid(&self, uuid: &str) -> Option<i64> {
-        sqlx::query_scalar("SELECT id FROM media_source WHERE uuid = ?")
-            .bind(uuid)
-            .fetch_optional(self.db.pool())
-            .await
-            .unwrap_or(None)
+    /// 同库来源匹配：先 `origin_path`；仅旧库 `origin_path IS NULL` 时按旧播放目标回退。
+    async fn find_existing_source(
+        &self,
+        library_id: i64,
+        origin: &scan_source_store::SourceOrigin,
+        parsed: &crate::strm::StrmPath,
+    ) -> Result<Option<scan_source_store::ScanSourceRow>> {
+        if let Some(row) =
+            scan_source_store::find_by_origin(&self.db, library_id, &origin.path).await?
+        {
+            return Ok(Some(row));
+        }
+        scan_source_store::find_legacy_by_target(&self.db, library_id, &parsed.path_url).await
     }
 
-    /// 为条目落一个媒体源（幂等，重复不churn）。返回 `(media_source.id, 是否复用旧行)`。
+    /// 落一条媒体源并返回 `(media_source.id, 是否复用未变的旧源)`。
     ///
-    /// 重复检测:该 item 下若已有**同物理路径**（`path`/`remote_path` = `parsed.path_url`）
-    /// 的 media_source,视为同一文件重复扫描 → **原样保留旧行**（uuid、探测结果 status、
-    /// 外挂字幕一律不动,不 UPDATE / 不删 / 不插）,返回 `(旧id, true)`。
-    /// 否则替换该条目的既有源:删旧 media_source + 外部字幕,插入新行,返回 `(新id, false)`。
-    ///
-    /// 旧逻辑无论路径是否相同都 `DELETE WHERE item_id` 再 INSERT,导致每次重扫复位
-    /// `status='pending'` 触发全量重探、更换 uuid、重挂字幕——本函数即修复此问题。
-    async fn upsert_media_source(
+    /// - 旧库空来源回填：只补 origin_path/指纹，保留 uuid 与旧探测元数据。
+    /// - 同一来源且指纹、播放目标、协议均未变：不写库（重扫不重置探测状态）。
+    /// - 同一来源被替换或目标改变：原地刷新并复位旧探测信息，uuid 与条目归属不变。
+    /// - 其它：追加新源（新 uuid），绝不删除同条目既有来源。
+    #[allow(clippy::too_many_arguments)]
+    async fn save_source(
         &self,
         item_id: i64,
         name: &str,
         parsed: &crate::strm::StrmPath,
+        origin: &scan_source_store::SourceOrigin,
         meta: &MediaMeta,
         now: &str,
-        uuid: &str,
-    ) -> Result<(Option<i64>, bool)> {
-        let existing: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM media_source WHERE item_id = ? AND (path = ? OR remote_path = ?) LIMIT 1",
-        )
-        .bind(item_id)
-        .bind(&parsed.path_url)
-        .bind(&parsed.path_url)
-        .fetch_optional(self.db.pool())
-        .await?;
-        if existing.is_some() {
-            return Ok((existing, true));
-        }
-
-        // 路径未命中（首次，或该条目既有源指向其它文件）→ 替换该条目的旧源与外部字幕。
-        sqlx::query("DELETE FROM external_subtitle WHERE media_source_id IN (SELECT id FROM media_source WHERE item_id = ?)")
-            .bind(item_id)
-            .execute(self.db.pool())
-            .await?;
-        sqlx::query("DELETE FROM media_source WHERE item_id = ?")
-            .bind(item_id)
-            .execute(self.db.pool())
-            .await?;
-
-        // 本地文件源进 Probe 队列（ffprobe 回填流信息后置 ok/failed）；
-        // http/strm 直链无本地文件可探，直接 ok。
-        let ms_status = if parsed.path_type == "local" {
-            "pending"
-        } else {
-            "ok"
+        matched: Option<scan_source_store::ScanSourceRow>,
+    ) -> Result<(i64, bool)> {
+        let scanned = scan_source_store::ScannedSource {
+            item_id,
+            name: name.to_string(),
+            target: scan_source_store::PlaybackTarget::from_parsed(
+                &parsed.path_type,
+                &parsed.path_url,
+            ),
+            origin: origin.clone(),
+            container: meta.container.clone(),
+            file_size: meta.file_size,
         };
-        let protocol = protocol_from_path_type(&parsed.path_type);
-        sqlx::query(
-            "INSERT INTO media_source (uuid, item_id, name, status, protocol, path, remote_path, container, file_size, file_duration, metadata, chapters, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(uuid)
-        .bind(item_id)
-        .bind(name)
-        .bind(ms_status)
-        .bind(&protocol)
-        .bind(if parsed.path_type == "local" { Some(&parsed.path_url) } else { None })
-        .bind(if parsed.path_type != "local" { Some(&parsed.path_url) } else { None })
-        .bind(&meta.container)
-        .bind(meta.file_size)
-        .bind(meta.file_second)
-        .bind(meta_metadata_json(meta))
-        .bind(meta_chapters_json(meta))
-        .bind(now)
-        .bind(now)
-        .execute(self.db.pool())
-        .await?;
-        Ok((self.media_source_id_by_uuid(uuid).await, false))
+        if let Some(src) = matched {
+            if src.origin_path.is_none() {
+                scan_source_store::backfill_origin(&self.db, src.id, origin, now).await?;
+                return Ok((src.id, true));
+            }
+            let same_origin =
+                src.origin_mtime_ns == origin.mtime_ns && src.origin_size == origin.size;
+            let same_target = src.protocol == scanned.target.protocol
+                && src.path.as_deref() == scanned.target.path.as_deref()
+                && src.remote_path.as_deref() == scanned.target.remote_path.as_deref();
+            if same_origin && same_target {
+                return Ok((src.id, true));
+            }
+            scan_source_store::refresh_source(&self.db, src.id, &scanned, now).await?;
+            return Ok((src.id, false));
+        }
+        let uuid = uuid::Uuid::new_v4().to_string();
+        let id = scan_source_store::insert_source(&self.db, &scanned, &uuid, now).await?;
+        Ok((id, false))
     }
 
     /// 按文件名前缀匹配并关联同目录字幕文件到 media_source（外部字幕）。
     async fn attach_subtitles_by_stem(
         &self,
-        media_source_id: Option<i64>,
+        media_source_id: i64,
         stem: &str,
         subtitle_files: &[PathBuf],
     ) {
-        let Some(media_source_id) = media_source_id else {
-            return;
-        };
         let now = emrs_core::emby::format_time_now();
 
         for sub in subtitle_files {
@@ -1302,15 +1282,52 @@ fn has_forced_marker(name: &str) -> bool {
     padded.contains(".forced.") || padded.contains("-forced-") || padded.contains("_forced_")
 }
 
-/// 从旧 path_type 字符串映射到 media_source.protocol 值。
-fn protocol_from_path_type(path_type: &str) -> String {
-    match path_type {
-        "local" => "file".to_string(),
-        "url" => "url".to_string(),
-        "strm" => "strm".to_string(),
-        // 其他 kind（http/https）由播放层 http 直链驱动处理
-        other => other.to_string(),
+/// 多信号媒体类型分类：复用已解析的 `pn`（不再重复拆扩展名）；父目录为季目录也算剧集。
+fn is_episode_media(path: &Path, pn: &filename::ParsedName) -> bool {
+    if pn.episode > 0 {
+        return true;
     }
+    path.parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|dir| filename::parse_season_folder(dir) >= 0)
+}
+
+/// 取第一个非空 provider id（NFO 优先，其次文件名）。
+fn first_non_empty(primary: Option<&str>, fallback: Option<&str>) -> Option<String> {
+    primary
+        .into_iter()
+        .chain(fallback)
+        .map(str::trim)
+        .find(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+/// 读取实际扫描文件（本地视频或 `.strm`）的来源身份：规范路径 + mtime 纳秒 + 大小。
+///
+/// 使用异步文件系统；规范化或 metadata/mtime 失败一律向上传播，不能以空指纹继续，
+/// 否则会把已有探测结果误判为“来源变更”而清空。
+async fn source_origin(path: &Path) -> Result<scan_source_store::SourceOrigin> {
+    let canonical = tokio::fs::canonicalize(path)
+        .await
+        .with_context(|| format!("规范化来源文件路径失败: {}", path.display()))?;
+    let meta = tokio::fs::metadata(&canonical)
+        .await
+        .with_context(|| format!("读取来源文件元数据失败: {}", path.display()))?;
+    let modified = meta
+        .modified()
+        .with_context(|| format!("读取来源文件修改时间失败: {}", path.display()))?;
+    let elapsed = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .with_context(|| format!("来源文件修改时间早于 UNIX 纪元: {}", path.display()))?;
+    let mtime_ns =
+        i64::try_from(elapsed.as_nanos()).context("来源文件修改时间超出 i64 纳秒范围")?;
+    let size = i64::try_from(meta.len()).context("来源文件大小超出 i64 范围")?;
+    Ok(scan_source_store::SourceOrigin {
+        path: normalize_canonical_path(&canonical),
+        mtime_ns: Some(mtime_ns),
+        size: Some(size),
+    })
 }
 
 /// Emby `SortName` 推导：把英文冠词（The/A/An）移到末尾（"The Matrix" → "Matrix, The"），
@@ -1363,6 +1380,24 @@ mod tests {
         assert!(scanner_classify(in_season));
     }
 
+    /// 异步来源读取成功取得指纹；文件缺失必须返回错误而非空指纹。
+    #[tokio::test]
+    async fn source_origin_is_async_and_reports_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("origin.mkv");
+        std::fs::write(&file, b"abc").unwrap();
+        let origin = source_origin(&file).await.unwrap();
+        assert_eq!(origin.size, Some(3));
+        assert!(origin.mtime_ns.is_some());
+        assert!(origin.path.ends_with("/origin.mkv"));
+
+        let missing = dir.path().join("missing.mkv");
+        assert!(
+            source_origin(&missing).await.is_err(),
+            "stat 失败必须返回错误，不能以空指纹覆盖已探测信息"
+        );
+    }
+
     #[test]
     fn forced_marker_detected_from_subtitle_filename() {
         // 点分/横杠/下划线包围的 forced 标签；末尾标签先剥扩展名命中
@@ -1413,18 +1448,8 @@ mod tests {
     }
 
     fn scanner_classify(path: &Path) -> bool {
-        // 复刻 classify_media 的判定（不依赖 self）
-        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-            let parsed = filename::parse_filename(stem);
-            if parsed.episode > 0 {
-                return true;
-            }
-        }
-        if let Some(parent) = path.parent()
-            && let Some(dir_name) = parent.file_name().and_then(|n| n.to_str())
-        {
-            return filename::parse_season_folder(dir_name) >= 0;
-        }
-        false
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let parsed = filename::parse_filename(stem);
+        is_episode_media(path, &parsed)
     }
 }

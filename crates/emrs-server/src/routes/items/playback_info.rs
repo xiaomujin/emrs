@@ -52,35 +52,31 @@ async fn playback_info_core(st: &AppState, ctx: AuthContext, id: String) -> Resp
             for media in &sources {
                 spawn_strm_probe(st, media);
             }
-            let mut media_sources = Vec::with_capacity(sources.len());
-            let mut play_session_id = String::new();
-            for (idx, media) in sources.iter().enumerate() {
-                match crate::emby::media_sources_json(
-                    &st.db,
-                    st.cfg.playback.signing_key.as_deref(),
-                    ctx.user_id,
-                    media,
-                    idx == 0,
-                )
-                .await
-                {
-                    Ok(ms) => {
-                        if play_session_id.is_empty() {
-                            play_session_id = media.uuid.as_deref().unwrap_or("").to_string();
-                        }
-                        media_sources.extend(ms);
-                    }
-                    Err(e) => {
-                        tracing::error!(error = %e, "playback_info: cannot issue ticket");
-                        return (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "未配置播放票据签名密钥 playback.signing_key",
-                        )
-                            .into_response();
-                    }
+            match crate::emby::media_sources_json_all(
+                &st.db,
+                st.cfg.playback.signing_key.as_deref(),
+                ctx.user_id,
+                &sources,
+            )
+            .await
+            {
+                Ok(media_sources) => {
+                    let play_session_id = sources
+                        .first()
+                        .and_then(|media| media.uuid.clone())
+                        .unwrap_or_default();
+                    axum::Json(PlaybackInfoResponseDto::new(media_sources, play_session_id))
+                        .into_response()
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "playback_info: cannot issue ticket");
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "未配置播放票据签名密钥 playback.signing_key",
+                    )
+                        .into_response()
                 }
             }
-            axum::Json(PlaybackInfoResponseDto::new(media_sources, play_session_id)).into_response()
         }
         Ok(_) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => {

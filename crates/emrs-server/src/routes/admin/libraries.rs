@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use emrs_infra::scanner::normalize_canonical_path;
+use emrs_infra::stores::library_store;
 
 use crate::state::AppState;
 
@@ -85,29 +86,6 @@ async fn fetch_paths_by_library(
     Ok(map)
 }
 
-/// 向 library_path 写入一批挂载点（按列表顺序赋 sort_order，path_type 固定 local）。
-/// 供 create 复用；update 走事务内先 DELETE 再本函数重插。
-async fn insert_library_paths(
-    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
-    library_id: i64,
-    paths: &[String],
-    now: &str,
-) -> Result<(), sqlx::Error> {
-    for (i, p) in paths.iter().enumerate() {
-        sqlx::query(
-            "INSERT INTO library_path (library_id, path, path_type, sort_order, updated_at) \
-             VALUES (?, ?, 'local', ?, ?)",
-        )
-        .bind(library_id)
-        .bind(p)
-        .bind(i as i64)
-        .bind(now)
-        .execute(&mut **tx)
-        .await?;
-    }
-    Ok(())
-}
-
 /// GET /admin/libraries：列出所有库。
 pub(super) async fn list_libraries(State(st): State<AppState>) -> Response {
     // 返回全部挂载点 paths（按 sort_order, id 排序）。
@@ -168,42 +146,29 @@ pub(super) async fn create_library(
 
     // 单路径去重：同路径库已存在时直接返回已有 id（防重复建库导致扫描翻倍）。
     // 多路径新建不去重——用户显式声明一个新库的多挂载点，语义上应新建。
-    if paths.len() == 1
-        && let Ok(Some(id)) = sqlx::query_scalar::<_, i64>(
-            "SELECT lp.library_id FROM library_path lp \
-             JOIN library l ON l.id = lp.library_id \
-             WHERE lp.path = ? LIMIT 1",
-        )
-        .bind(&paths[0])
-        .fetch_optional(st.db.pool())
-        .await
+    if paths.len() == 1 {
+        match library_store::find_id_by_path(&st.db, &paths[0]).await {
+            Ok(Some(id)) => {
+                return axum::Json(json!({ "id": id, "name": body.name, "existing": true }))
+                    .into_response();
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::error!(error = %e, "create_library existing lookup failed");
+                return (StatusCode::INTERNAL_SERVER_ERROR, "创建失败").into_response();
+            }
+        }
+    }
+
+    // 建库与绑定全部挂载点在 library_store 的同一事务内完成，server 不再拼写 SQL。
+    match library_store::create_with_paths(
+        &st.db,
+        &body.name,
+        body.collection_type.as_deref().unwrap_or("tvshows"),
+        &paths,
+    )
+    .await
     {
-        return axum::Json(json!({ "id": id, "name": body.name, "existing": true }))
-            .into_response();
-    }
-
-    let now = crate::emby::format_time_now();
-    let result: Result<i64, sqlx::Error> = async {
-        let mut tx = st.db.pool().begin().await?;
-        sqlx::query("INSERT INTO library (name, collection_type) VALUES (?, ?)")
-            .bind(&body.name)
-            .bind(body.collection_type.as_deref().unwrap_or("tvshows"))
-            .execute(&mut *tx)
-            .await?;
-        // sqlx Any 池下 last_insert_id 不可靠，回查取 id（三方言通用）
-        let id: i64 = sqlx::query_scalar::<_, i64>(
-            "SELECT id FROM library WHERE name = ? ORDER BY id DESC LIMIT 1",
-        )
-        .bind(&body.name)
-        .fetch_one(&mut *tx)
-        .await?;
-        insert_library_paths(&mut tx, id, &paths, &now).await?;
-        tx.commit().await?;
-        Ok(id)
-    }
-    .await;
-
-    match result {
         Ok(id) => {
             axum::Json(json!({ "id": id, "name": body.name, "paths": paths })).into_response()
         }
@@ -273,34 +238,16 @@ pub(super) async fn update_library(
         return (StatusCode::BAD_REQUEST, "路径非法（归一化后为空）").into_response();
     }
 
-    let now = crate::emby::format_time_now();
-    let result: Result<bool, sqlx::Error> = async {
-        let mut tx = st.db.pool().begin().await?;
-        let r = sqlx::query(
-            "UPDATE library SET name = ?, collection_type = COALESCE(?, collection_type), updated_at = ? WHERE id = ?",
-        )
-        .bind(&body.name)
-        .bind(&body.collection_type)
-        .bind(&now)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-        if r.rows_affected() == 0 {
-            // 库不存在：回滚（无副作用）
-            return Ok(false);
-        }
-        // 全量重设挂载点：无外部引用 library_path.id，删除重插最稳妥（保留库内路径唯一性由 sort_order 序号保证）。
-        sqlx::query("DELETE FROM library_path WHERE library_id = ?")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        insert_library_paths(&mut tx, id, &paths, &now).await?;
-        tx.commit().await?;
-        Ok(true)
-    }
-    .await;
-
-    match result {
+    // 更新与全量重设挂载点走 library_store 的单事务；库不存在时返回 false → 404。
+    match library_store::update_with_paths(
+        &st.db,
+        id,
+        &body.name,
+        body.collection_type.as_deref(),
+        &paths,
+    )
+    .await
+    {
         Ok(true) => StatusCode::OK.into_response(),
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => {

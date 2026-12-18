@@ -8,6 +8,10 @@
 //!
 //! 注意：mysql/pg 测试库必须为空库或可重复迁移库（Migrator 依赖 `_sqlx_migrations` 幂等）。
 
+use std::borrow::Cow;
+
+use sqlx::migrate::{MigrationType, Migrator};
+
 use emrs_core::config::StorageConfig;
 use emrs_infra::db::{Db, Dialect};
 
@@ -19,6 +23,7 @@ const MIGRATIONS: &[&str] = &[
     "0004_media",
     "0005_user_data",
     "0006_system",
+    "0007_media_identity",
 ];
 
 /// 建表总数（20 张业务表 + `_sqlx_migrations` 元数据表）。
@@ -33,6 +38,67 @@ fn tmp_sqlite_dsn(tag: &str) -> String {
         "sqlite:{}?mode=rwc",
         db.to_string_lossy().replace('\\', "/")
     )
+}
+
+/// 打开一个独立的临时 SQLite 测试库。
+async fn connect_sqlite(tag: &str) -> Db {
+    Db::connect(&StorageConfig {
+        dsn: tmp_sqlite_dsn(tag),
+        max_connections: 4,
+    })
+    .await
+    .unwrap()
+}
+
+/// 从内嵌迁移克隆前六版（保留原校验和）构造旧版 SQLx 迁移器，模拟旧库升级入口。
+fn old_sqlite_migrator() -> Migrator {
+    let migrations = Dialect::Sqlite
+        .migrator()
+        .iter()
+        .filter(|migration| migration.version <= 6)
+        .cloned()
+        .collect::<Vec<_>>();
+    Migrator {
+        migrations: Cow::Owned(migrations),
+        ..Migrator::DEFAULT
+    }
+}
+
+/// 插入一个最小媒体库并返回 id。
+async fn insert_library(db: &Db, name: &str) -> i64 {
+    sqlx::query("INSERT INTO library (name) VALUES (?)")
+        .bind(name)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    sqlx::query_scalar("SELECT id FROM library WHERE name = ?")
+        .bind(name)
+        .fetch_one(db.pool())
+        .await
+        .unwrap()
+}
+
+/// 插入一个最小 item 并返回 id（标题在单个测试库内唯一）。
+async fn insert_item(
+    db: &Db,
+    item_type: &str,
+    library_id: i64,
+    tmdb_id: Option<&str>,
+    title: &str,
+) -> i64 {
+    sqlx::query("INSERT INTO item (type, library_id, tmdb_id, title) VALUES (?, ?, ?, ?)")
+        .bind(item_type)
+        .bind(library_id)
+        .bind(tmdb_id)
+        .bind(title)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    sqlx::query_scalar("SELECT id FROM item WHERE title = ?")
+        .bind(title)
+        .fetch_one(db.pool())
+        .await
+        .unwrap()
 }
 
 async fn run_acceptance(dsn: &str, dialect: Dialect) {
@@ -66,6 +132,10 @@ async fn run_acceptance(dsn: &str, dialect: Dialect) {
         .await
         .unwrap();
     sqlx::query("SELECT path_type FROM item_image WHERE 1 = 0")
+        .fetch_optional(db.pool())
+        .await
+        .unwrap();
+    sqlx::query("SELECT origin_path, origin_mtime_ns, origin_size FROM media_source WHERE 1 = 0")
         .fetch_optional(db.pool())
         .await
         .unwrap();
@@ -163,4 +233,276 @@ fn dialect_ddl_tables_consistent() {
         let table_name = t.trim_matches('"');
         assert!(all_down.contains(table_name), "down 迁移缺少表 {t}");
     }
+}
+
+/// 真走旧 6 版 SQLx 迁移入库再升级到 0007：旧行保留、origin 三列可空且不猜测，
+/// TMDB 唯一性变为每库每类型并保留 NULL 语义，重复迁移幂等。
+#[tokio::test]
+async fn sqlite_upgrade_from_six_preserves_rows_and_scopes_tmdb_to_library() {
+    let db = connect_sqlite("0007-upgrade").await;
+    old_sqlite_migrator().run(db.pool()).await.unwrap();
+    let lib_a = insert_library(&db, "upgrade-lib-a").await;
+    let lib_b = insert_library(&db, "upgrade-lib-b").await;
+    let movie_a = insert_item(&db, "movie", lib_a, Some("42"), "Old Movie A").await;
+    let series_a = insert_item(&db, "series", lib_a, Some("43"), "Old Series A").await;
+    sqlx::query(
+        "INSERT INTO media_source (uuid, item_id, name, protocol, path) \
+         VALUES ('old-local-source', ?, 'old.mkv', 'file', 'D:/old/library/old.mkv')",
+    )
+    .bind(movie_a)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO media_source (uuid, item_id, name, protocol, remote_path) \
+         VALUES ('old-strm-source', ?, 'old.strm', 'url', 'https://example.invalid/old.mp4')",
+    )
+    .bind(series_a)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO user_item_data \
+         (user_id, item_id, played, play_count, playback_position_ticks, is_favorite) \
+         VALUES (1, ?, 1, 3, 123456789, 1)",
+    )
+    .bind(movie_a)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    assert!(
+        sqlx::query("SELECT origin_path FROM media_source WHERE 1 = 0")
+            .fetch_optional(db.pool())
+            .await
+            .is_err()
+    );
+    db.migrate().await.unwrap();
+    db.migrate().await.unwrap();
+
+    let old_movie: (String, Option<String>) =
+        sqlx::query_as("SELECT title, tmdb_id FROM item WHERE id = ?")
+            .bind(movie_a)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        old_movie,
+        ("Old Movie A".to_string(), Some("42".to_string()))
+    );
+    type MediaOrigin = (Option<String>, Option<String>, Option<i64>, Option<i64>);
+    let media: Vec<MediaOrigin> = sqlx::query_as(
+        "SELECT COALESCE(path, remote_path), origin_path, origin_mtime_ns, origin_size \
+         FROM media_source ORDER BY id",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(media.len(), 2);
+    assert!(media.iter().all(|(location, origin_path, mtime, size)| {
+        location.is_some() && origin_path.is_none() && mtime.is_none() && size.is_none()
+    }));
+    let saved: (i64, i64, Option<i64>, i64) = sqlx::query_as(
+        "SELECT played, play_count, playback_position_ticks, is_favorite \
+         FROM user_item_data WHERE user_id = 1 AND item_id = ?",
+    )
+    .bind(movie_a)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(saved, (1, 3, Some(123456789), 1));
+
+    let indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'index' \
+         AND tbl_name IN ('item', 'media_source')",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    for expected in [
+        "unx_item_library_movie_tmdb",
+        "unx_item_library_series_tmdb",
+        "idx_media_source_origin_path",
+    ] {
+        assert!(
+            indexes.iter().any(|name| name == expected),
+            "缺少新索引 {expected}"
+        );
+    }
+    assert!(!indexes.iter().any(|name| name == "unx_item_movie_tmdb"));
+
+    // 跨库同 TMDB 允许；同库同类型冲突；电影/剧集按 type 隔离；NULL 可重复。
+    insert_item(&db, "movie", lib_b, Some("42"), "Cross Library Same TMDB").await;
+    let same_library_dup = sqlx::query(
+        "INSERT INTO item (type, library_id, tmdb_id, title) \
+         VALUES ('movie', ?, '42', 'Same Library Duplicate')",
+    )
+    .bind(lib_a)
+    .execute(db.pool())
+    .await;
+    assert!(same_library_dup.is_err(), "同库同类型同 TMDB 应被拒绝");
+    insert_item(&db, "series", lib_a, Some("42"), "Series Same TMDB").await;
+    insert_item(&db, "movie", lib_b, None, "Null TMDB One").await;
+    insert_item(&db, "movie", lib_b, None, "Null TMDB Two").await;
+}
+
+/// 无跨库冲突时 down 正常回滚到第 6 版：恢复原全局唯一索引、移除新列、旧数据不丢，
+/// 并可再次升级回 0007。
+#[tokio::test]
+async fn sqlite_down_restores_global_tmdb_uniqueness_and_keeps_rows() {
+    let db = connect_sqlite("0007-down-ok").await;
+    old_sqlite_migrator().run(db.pool()).await.unwrap();
+    let lib_a = insert_library(&db, "down-lib-a").await;
+    let lib_b = insert_library(&db, "down-lib-b").await;
+    let movie_a = insert_item(&db, "movie", lib_a, Some("55"), "Down Movie A").await;
+    let _movie_b = insert_item(&db, "movie", lib_b, Some("66"), "Down Movie B").await;
+    sqlx::query(
+        "INSERT INTO user_item_data \
+         (user_id, item_id, play_count, playback_position_ticks, is_favorite) \
+         VALUES (1, ?, 2, 987654321, 1)",
+    )
+    .bind(movie_a)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    db.migrate().await.unwrap();
+
+    Dialect::Sqlite.migrator().undo(db.pool(), 6).await.unwrap();
+
+    assert!(
+        sqlx::query("SELECT origin_path FROM media_source WHERE 1 = 0")
+            .fetch_optional(db.pool())
+            .await
+            .is_err(),
+        "回滚应移除 0007 新增列"
+    );
+    let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(version, 6, "第 7 版迁移应已回滚");
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM item")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(rows, 2, "回滚不得删除既有媒体记录");
+    let saved: (i64, Option<i64>, i64) = sqlx::query_as(
+        "SELECT play_count, playback_position_ticks, is_favorite \
+         FROM user_item_data WHERE user_id = 1 AND item_id = ?",
+    )
+    .bind(movie_a)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(saved, (2, Some(987654321), 1), "回滚不得丢收藏与进度");
+    let conflict = sqlx::query(
+        "INSERT INTO item (type, library_id, tmdb_id, title) \
+         VALUES ('movie', ?, '55', 'Cross Library After Down')",
+    )
+    .bind(lib_b)
+    .execute(db.pool())
+    .await;
+    assert!(conflict.is_err(), "回滚后应恢复按类型全局 TMDB 唯一性");
+    let new_indexes: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' \
+         AND name IN ('unx_item_library_movie_tmdb', 'unx_item_library_series_tmdb')",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(new_indexes, 0, "回滚应移除每库唯一索引");
+
+    db.migrate().await.unwrap();
+    assert!(
+        sqlx::query("SELECT origin_path FROM media_source WHERE 1 = 0")
+            .fetch_optional(db.pool())
+            .await
+            .is_ok(),
+        "回滚后可再次升级回 0007"
+    );
+}
+
+/// 已存在跨库同 TMDB 时 down 先恢复原全局唯一索引会自然冲突并整体回滚：
+/// 重复行、第 7 版状态与每库唯一索引均保留。
+#[tokio::test]
+async fn sqlite_down_refuses_cross_library_tmdb_duplicates() {
+    let db = connect_sqlite("0007-down-blocked").await;
+    old_sqlite_migrator().run(db.pool()).await.unwrap();
+    let lib_a = insert_library(&db, "blocked-lib-a").await;
+    let lib_b = insert_library(&db, "blocked-lib-b").await;
+    let lib_c = insert_library(&db, "blocked-lib-c").await;
+    db.migrate().await.unwrap();
+    let _dup_a = insert_item(&db, "movie", lib_a, Some("dup-7"), "Dup A").await;
+    let _dup_b = insert_item(&db, "movie", lib_b, Some("dup-7"), "Dup B").await;
+
+    let error = Dialect::Sqlite
+        .migrator()
+        .undo(db.pool(), 6)
+        .await
+        .unwrap_err()
+        .to_string()
+        .to_lowercase();
+    assert!(
+        error.contains("unique"),
+        "应由恢复原全局唯一索引检测阻止回滚：{error}"
+    );
+
+    let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(version, 7, "回滚被阻止后第 7 版应仍生效");
+    let kept: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM item WHERE type = 'movie' AND tmdb_id = 'dup-7'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(kept, 2, "跨库重复行必须原样保留");
+    assert!(
+        sqlx::query("SELECT origin_path FROM media_source WHERE 1 = 0")
+            .fetch_optional(db.pool())
+            .await
+            .is_ok(),
+        "被阻止时不应提前删除 origin 列"
+    );
+    let same_library_dup = sqlx::query(
+        "INSERT INTO item (type, library_id, tmdb_id, title) \
+         VALUES ('movie', ?, 'dup-7', 'Dup Again In A')",
+    )
+    .bind(lib_a)
+    .execute(db.pool())
+    .await;
+    assert!(same_library_dup.is_err(), "失败回滚应保留每库唯一索引");
+    let _dup_c = insert_item(&db, "movie", lib_c, Some("dup-7"), "Dup C").await;
+}
+
+/// 三方言均已内嵌 0007；MySQL TEXT 索引限定前缀，SQLite/PG 的 64 位列类型正确。
+#[test]
+fn media_identity_migrations_embedded_for_all_dialects() {
+    for dialect in [Dialect::Sqlite, Dialect::Mysql, Dialect::Postgres] {
+        let migrator = dialect.migrator();
+        let up = migrator
+            .iter()
+            .find(|m| m.version == 7 && m.migration_type == MigrationType::ReversibleUp)
+            .unwrap_or_else(|| panic!("{dialect:?} 缺少 0007 up 迁移"));
+        let down = migrator
+            .iter()
+            .find(|m| m.version == 7 && m.migration_type == MigrationType::ReversibleDown)
+            .unwrap_or_else(|| panic!("{dialect:?} 缺少 0007 down 迁移"));
+        assert!(up.sql.contains("origin_path"));
+        assert!(up.sql.contains("unx_item_library_movie_tmdb"));
+        assert!(down.sql.contains("unx_item_movie_tmdb"));
+    }
+    let up_sql = |dialect: Dialect| {
+        dialect
+            .migrator()
+            .iter()
+            .find(|m| m.version == 7 && m.migration_type == MigrationType::ReversibleUp)
+            .unwrap()
+            .sql
+            .to_string()
+    };
+    assert!(up_sql(Dialect::Mysql).contains("origin_path(191)"));
+    assert!(up_sql(Dialect::Sqlite).contains("origin_mtime_ns INTEGER"));
+    assert!(up_sql(Dialect::Postgres).contains("origin_mtime_ns BIGINT"));
 }

@@ -72,6 +72,12 @@ static RE_MERGED_EPISODE: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
+/// 仅剥离已确认的版本/画质后缀；版本词须以分隔符与前面非空标题相邻，
+/// 不得把任意短后缀（如 `Part1`）或标题内词（如 `Climax`）当作版本剥掉。
+static RE_VERSION_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:[\s._\-\[\(【（]+(?:2160p|1080p|1080i|720p|576p|480p|4k|8k|director['’]?s?[\s._\-]*cut|导演剪辑版?|extended|unrated|remastered|imax|theatrical)[\s._\-\]】）)]*)+$").unwrap()
+});
+
 /// 文件名解析结果。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ParsedName {
@@ -97,19 +103,59 @@ impl ParsedName {
     }
 }
 
-/// 解析单个路径段（自动去扩展名）。
+/// 解析单个文件名或路径段：只剥真实媒体扩展名及已知版本后缀（1080p/2160p/导演剪辑等），
+/// 不再把任意短后缀当扩展名；`Film.Part1` 与 `Film.Part2` 因而保持不同标题。
 pub fn parse_filename(name: &str) -> ParsedName {
-    let base = match name.rsplit_once('.') {
-        Some((stem, ext))
-            if !ext.is_empty()
-                && ext.len() <= 5
-                && ext.chars().all(|c| c.is_ascii_alphanumeric()) =>
-        {
-            stem
-        }
+    let stem = match name.rsplit_once('.') {
+        Some((stem, ext)) if is_media_extension(ext) => stem,
         _ => name,
     };
+    let base = match RE_VERSION_SUFFIX.find(stem) {
+        Some(matched) => {
+            let title = &stem[..matched.start()];
+            // 纯版本标记（如 `IMAX`）不能把标题剥成空白，否则保留原文。
+            if title
+                .trim_matches(|c: char| {
+                    matches!(
+                        c,
+                        ' ' | '\t'
+                            | '\r'
+                            | '\n'
+                            | '.'
+                            | '_'
+                            | '-'
+                            | '+'
+                            | '~'
+                            | '['
+                            | ']'
+                            | '('
+                            | ')'
+                            | '【'
+                            | '】'
+                            | '（'
+                            | '）'
+                    )
+                })
+                .is_empty()
+            {
+                stem
+            } else {
+                title
+            }
+        }
+        None => stem,
+    };
     parse_base(base)
+}
+
+/// 判断后缀是否为真实媒体扩展名（只对真实扩展名做一次剥离）。
+fn is_media_extension(ext: &str) -> bool {
+    let ext = ext.to_ascii_lowercase();
+    crate::probe::is_video_ext(&ext)
+        || matches!(
+            ext.as_str(),
+            "strm" | "rmvb" | "rm" | "vob" | "ogm" | "asf" | "divx" | "mts"
+        )
 }
 
 /// 解析季目录名，返回季号。非季目录返回 -1，Specials 返回 0。
@@ -393,5 +439,34 @@ mod tests {
         assert_eq!(chinese_number("十二"), Some(12));
         assert_eq!(chinese_number("二十"), Some(20));
         assert_eq!(chinese_number("三十七"), Some(37));
+    }
+
+    /// 仅剥离已确认的版本后缀，并保持 Part/Climax/IMAX 等标题内容完整。
+    #[test]
+    fn only_known_version_suffixes_are_stripped() {
+        assert_eq!(parse_filename("Film.Part1").title, "Film.Part1");
+        assert_eq!(parse_filename("Film.Part2").title, "Film.Part2");
+        assert_eq!(parse_filename("Film.Part1.mkv").title, "Film.Part1");
+        assert_eq!(
+            (
+                parse_filename("Climax").title.as_str(),
+                parse_filename("Unextended").title.as_str()
+            ),
+            ("Climax", "Unextended")
+        );
+        assert_eq!(parse_filename("IMAX").title, "IMAX");
+        let hd = parse_filename("Feature (2022).1080p");
+        assert_eq!((hd.title.as_str(), hd.year), ("Feature", Some(2022)));
+        let uhd = parse_filename("Feature (2022).2160p");
+        assert_eq!((uhd.title.as_str(), uhd.year), ("Feature", Some(2022)));
+        let cut = parse_filename("Feature (2022) Director's Cut");
+        assert_eq!((cut.title.as_str(), cut.year), ("Feature", Some(2022)));
+        let dotted = parse_filename("Film.2022.Directors.Cut.mkv");
+        assert_eq!((dotted.title.as_str(), dotted.year), ("Film", Some(2022)));
+        let chinese = parse_filename("Feature (2022) 导演剪辑版");
+        assert_eq!(
+            (chinese.title.as_str(), chinese.year),
+            ("Feature", Some(2022))
+        );
     }
 }

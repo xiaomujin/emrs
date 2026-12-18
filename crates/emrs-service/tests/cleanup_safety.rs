@@ -371,7 +371,7 @@ async fn default_grace_keeps_missing_source_after_two_checks() {
     assert!(ItemsStore::item_exists(&db, witness.id).await.unwrap());
 }
 
-/// 无来源位置的旧 `.strm`（阶段 1 无 origin 信息）即使目标缺失也保留记录和用户数据。
+/// 无来源位置的旧 `.strm`（显式构造 origin 为 NULL）即使目标缺失也保留记录和用户数据。
 #[tokio::test]
 async fn legacy_strm_without_source_location_is_preserved() {
     let fixture = tempfile::tempdir().unwrap();
@@ -385,6 +385,13 @@ async fn legacy_strm_without_source_location_is_preserved() {
 
     let db = open_db(&workspace.join("state.db")).await;
     scan(&db, &library).await;
+    sqlx::query(
+        "UPDATE media_source SET origin_path = NULL, origin_mtime_ns = NULL, origin_size = NULL \
+         WHERE name = 'Legacy Movie 2023.strm'",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
     let item = movie(&db, "Legacy Movie").await;
     mark_favorite_with_progress(&db, item.id, 8_000).await;
     let pipeline = make_pipeline(&db, 0);
@@ -393,6 +400,95 @@ async fn legacy_strm_without_source_location_is_preserved() {
     pipeline.detect_deletions().await.unwrap();
 
     assert_preserved(&db, item.id, 8_000).await;
+}
+
+/// 有来源记录的远端/本地 STRM 只核对来源文件：远端目标不访问、目标失效但来源仍在即保留。
+#[tokio::test]
+async fn known_origin_strm_is_judged_by_source_file_only() {
+    let fixture = tempfile::tempdir().unwrap();
+    let workspace = fixture.path();
+    let library = workspace.join("library");
+    let remote_source = library.join("Remote Known 2024.strm");
+    let local_source = library.join("Dead Target 2024.strm");
+    write_file(
+        &remote_source,
+        b"https://example.invalid/never-requested.mkv\n",
+    );
+    write_file(&local_source, b"missing-target.mkv\n");
+    write_file(&library.join("Witness 2024.mkv"), b"online");
+
+    let db = open_db(&workspace.join("state.db")).await;
+    scan(&db, &library).await;
+    let remote = movie(&db, "Remote Known").await;
+    let local = movie(&db, "Dead Target").await;
+    mark_favorite_with_progress(&db, remote.id, 10_000).await;
+    let pipeline = make_pipeline(&db, 0);
+
+    pipeline.detect_deletions().await.unwrap();
+    pipeline.detect_deletions().await.unwrap();
+    assert_preserved(&db, remote.id, 10_000).await;
+    assert!(ItemsStore::item_exists(&db, local.id).await.unwrap());
+
+    // 改写 STRM 目标并用真实重扫刷新目标：来源文件仍在，不检查新 URL，也不误删。
+    let updated_url = "https://example.invalid/updated-target.mkv";
+    write_file(&remote_source, format!("{updated_url}\n").as_bytes());
+    scan(&db, &library).await;
+    let sources = ItemsStore::list_media_sources(&db, remote.id)
+        .await
+        .unwrap();
+    assert_eq!(sources.len(), 1, "重扫应只刷新原来源的目标");
+    assert_eq!(sources[0].path_url.as_deref(), Some(updated_url));
+    pipeline.detect_deletions().await.unwrap();
+    pipeline.detect_deletions().await.unwrap();
+    assert_preserved(&db, remote.id, 10_000).await;
+}
+
+/// 已知来源 `.strm` 文件被移除：同挂载点有可读见证且两次确认才清理；无见证的挂载保留。
+#[tokio::test]
+async fn removed_strm_origin_is_cleaned_only_with_mount_witness() {
+    let fixture = tempfile::tempdir().unwrap();
+    let workspace = fixture.path();
+    let witnessed = workspace.join("witnessed-lib");
+    let quiet = workspace.join("quiet-lib");
+    let witnessed_strm = witnessed.join("Removed Remote 2024.strm");
+    let quiet_strm = quiet.join("Quiet Removed 2024.strm");
+    write_file(
+        &witnessed_strm,
+        b"https://example.invalid/never-requested.mkv\n",
+    );
+    write_file(
+        &quiet_strm,
+        b"https://example.invalid/also-never-requested.mkv\n",
+    );
+    write_file(&witnessed.join("Witness 2024.mkv"), b"online");
+
+    let db = open_db(&workspace.join("state.db")).await;
+    scan(&db, &witnessed).await;
+    scan(&db, &quiet).await;
+    let item = movie(&db, "Removed Remote").await;
+    let quiet_item = movie(&db, "Quiet Removed").await;
+    mark_favorite_with_progress(&db, item.id, 13_000).await;
+    std::fs::remove_file(&witnessed_strm).unwrap();
+    std::fs::remove_file(&quiet_strm).unwrap();
+    let pipeline = make_pipeline(&db, 0);
+
+    pipeline.detect_deletions().await.unwrap();
+    assert_preserved(&db, item.id, 13_000).await;
+    assert!(ItemsStore::item_exists(&db, quiet_item.id).await.unwrap());
+    pipeline.detect_deletions().await.unwrap();
+
+    assert!(
+        ItemsStore::get_item(&db, item.id, USER_ID)
+            .await
+            .unwrap()
+            .is_none(),
+        "有见证的挂载点第二次确认后应清理缺失来源的 STRM"
+    );
+    assert!(
+        ItemsStore::item_exists(&db, quiet_item.id).await.unwrap(),
+        "无在线见证的挂载点必须保留缺失来源的 STRM"
+    );
+    assert!(witnessed.join("Witness 2024.mkv").exists());
 }
 
 /// 同库多挂载点：A 挂载的源全缺失或根离线时，同库 B 的在线文件不能给 A 作证。
@@ -492,7 +588,13 @@ async fn witness_on_later_page_supports_two_check_cleanup() {
     }
 
     let readable = |source: &emrs_infra::stores::cleanup_store::CleanupSource| {
-        let local = emrs_core::playback::local_file_path(&source.path);
+        let local = emrs_core::playback::local_file_path(
+            source
+                .origin_path
+                .as_deref()
+                .or(source.path.as_deref())
+                .unwrap(),
+        );
         let path = Path::new(local.as_ref());
         std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
             && std::fs::File::open(path).is_ok()

@@ -45,7 +45,7 @@ pub struct Pipeline {
     probe_notify: Arc<Notify>,
     /// scrape 阶段唤醒信号
     scrape_notify: Arc<Notify>,
-    /// 本地媒体源缺失的仅内存跟踪（进程重启重新计时）。
+    /// 媒体源缺失的仅内存跟踪（进程重启重新计时）。
     cleanup: CleanupTracker,
 }
 
@@ -305,7 +305,7 @@ impl Pipeline {
         }
     }
 
-    /// 删除检测：显式检查全部媒体库的本地媒体源，返回实际删除的源数量。
+    /// 删除检测：显式检查全部媒体库的已知协议媒体源，返回实际删除的源数量。
     ///
     /// 每库按 [`Self::detect_deletions_for_library`] 的规则独立判断；清扫任一步
     /// 数据库出错都会向上返回。扫描完成后的自动检查只对成功且无错误的库单独调用。
@@ -321,12 +321,13 @@ impl Pipeline {
         Ok(removed)
     }
 
-    /// 只检查并清理指定媒体库的本地媒体源，返回实际删除的源数量。
+    /// 只检查并清理指定媒体库的已知协议媒体源，返回实际删除的源数量。
     ///
-    /// 按库分页读取源，按路径组件匹配最长的注册挂载根；只把 `NotFound` 纳入候选，
-    /// 同一源至少两次独立检查确认缺失且超过 `delete_grace_secs` 宽限期后，才在删除前
-    /// 再次核实并调用事务条件删除。根不可读、挂载点全量消失、库外/含 `..`/无来源
-    /// 位置的旧 `.strm` 等一律保留。调用方须在库扫描成功且 `stats.errors == 0` 后调用。
+    /// 按库分页读取源：有 `origin_path` 的新源只核对来源文件，旧库普通本地文件回退
+    /// `path`，旧 `.strm` 保留；按路径组件匹配最长的注册挂载根。只把 `NotFound` 纳入
+    /// 候选，同一源至少两次独立检查确认缺失且超过 `delete_grace_secs` 宽限期后，才在
+    /// 删除前再次核实并调用事务条件删除。根不可读、挂载点全量消失、库外/含 `..` 等
+    /// 一律保留。调用方须在库扫描成功且 `stats.errors == 0` 后调用。
     pub async fn detect_deletions_for_library(&self, library_id: i64) -> Result<usize> {
         let removed = self.sweep_library(library_id).await?;
         if removed > 0 {

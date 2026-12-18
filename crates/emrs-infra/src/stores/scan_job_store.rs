@@ -7,23 +7,25 @@
 //! 说明：`added` / `updated` 由调用方（importer 阶段）从 `ScanStats` 折算成 i64 传入，
 //! store 不依赖 importer 类型，保持数据访问层的下游纯净。
 
+use anyhow::Context;
+
+use super::insert;
 use crate::db::Db;
 
 /// 创建一个 pending 扫描任务，返回其 id。
 pub async fn create(db: &Db, library_id: i64, triggered_by: &str) -> anyhow::Result<i64> {
     let now = emrs_core::emby::format_time_now();
-    sqlx::query(
+    let id = insert::insert_returning_id(
+        db.pool(),
+        db.dialect(),
+        "INSERT INTO scan_job (library_id, status, triggered_by, created_at) \
+         VALUES ($1, 'pending', $2, $3) RETURNING id",
         "INSERT INTO scan_job (library_id, status, triggered_by, created_at) \
          VALUES (?, 'pending', ?, ?)",
+        |q| q.bind(library_id).bind(triggered_by).bind(&now),
     )
-    .bind(library_id)
-    .bind(triggered_by)
-    .bind(&now)
-    .execute(db.pool())
-    .await?;
-    let id = sqlx::query_scalar::<_, i64>("SELECT id FROM scan_job ORDER BY id DESC LIMIT 1")
-        .fetch_one(db.pool())
-        .await?;
+    .await
+    .context("创建扫描任务 scan_job 失败")?;
     Ok(id)
 }
 

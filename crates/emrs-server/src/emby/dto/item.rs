@@ -5,7 +5,7 @@
 
 use serde::Serialize;
 
-use super::media_source::{MediaSourceDto, media_sources_json};
+use super::media_source::{MediaSourceDto, media_sources_json_all};
 use super::person::person_item_dto;
 use super::shared::{
     GenreItemDto, ItemImageFlags, StudioDto, emby_date, item_user_data, provider_ids,
@@ -461,8 +461,10 @@ pub fn item_to_json(
     }
 }
 
-/// 为详情 item 附加 MediaSources（文件大小/时长等媒体信息）。
+/// 为详情 item 附加全部 MediaSources（与 PlaybackInfo 共用稳定顺序的多源组装）。
+///
 /// 仅 Movie/Episode（有 media 的项）会附加；Season/Series 等 folder 项保持不附加。
+/// 无来源、查询失败或签票失败时保持不附加，兼容原详情的省略语义。
 pub async fn attach_media_sources(
     db: &Db,
     signing_key: Option<&str>,
@@ -473,10 +475,11 @@ pub async fn attach_media_sources(
     if !matches!(item.item_type.as_str(), "Movie" | "Episode") {
         return;
     }
-    if let Ok(Some(media)) = ItemsStore::get_playback_info(db, item.id).await
-        && let Ok(sources) = media_sources_json(db, signing_key, user_id, &media, true).await
+    if let Ok(sources) = ItemsStore::list_media_sources(db, item.id).await
+        && let Ok(media_sources) = media_sources_json_all(db, signing_key, user_id, &sources).await
+        && !media_sources.is_empty()
     {
-        dto.media_sources = Some(sources);
+        dto.media_sources = Some(media_sources);
     }
 }
 

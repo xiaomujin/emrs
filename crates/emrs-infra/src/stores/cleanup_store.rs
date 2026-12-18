@@ -1,9 +1,11 @@
-//! 扫描清理的源级读写：按库分页列出本地媒体源，并按事务内的条件删除单条源。
+//! 扫描清理的源级读写：按库分页列出已知协议的媒体源，并按事务内的条件删除单条源。
 //!
 //! 删除检测不能在事务外缓存「源仍存在且仍属于某条目」的判断：扫描、探测或重刮
 //! 随时可能替换 `media_source` 行。这里把身份校验与全部删除放进同一事务，先以
 //! 条件 `DELETE` 的受影响行数确认快照仍有效，再继续清理；任何数据库错误都通过
 //! `?` 返回并回滚整笔事务。
+//! 快照同时带上目标位置、协议、`origin_path` 与来源指纹（mtime/size），删除前全部
+//! 以 NULL 安全方式复核；已知来源的 STRM 由来源文件是否存在决定，不把远端地址当本地文件。
 //!
 //! 占位符按方言显式选取：SQLite / PostgreSQL 共用 `$1`、`$2`…，MySQL 用 `?`。
 //! 两套 SQL 都在调用点完整写出，不做运行期字符串替换。
@@ -12,11 +14,12 @@ use anyhow::Context;
 
 use crate::db::{Db, Dialect};
 
-/// 一条本地媒体源在清理前的快照，含库归属与源身份字段。
+/// 一条已知协议媒体源在清理前的快照，含库归属、目标位置、来源与指纹字段。
 ///
-/// `library_id` 来自 `media_source.item_id` 关联的 `item.library_id`；`path` 只取
-/// `protocol = 'file'` 且非 NULL 的本地路径。快照只记录「上次看到的身份」，
-/// 真正删除时 [`remove_if_unchanged`] 会在事务内重新校验全部字段。
+/// `library_id` 来自 `media_source.item_id` 关联的 `item.library_id`。`path` 是本地
+/// 目标位置（可能 NULL），`remote_path` 是远端目标位置（可能 NULL）；`origin_path`
+/// 是本库来源文件（本地视频或 `.strm` 本身），旧库行为 NULL。快照只记录「上次看到的
+/// 身份」，真正删除时 [`remove_if_unchanged`] 会在事务内重新校验全部字段。
 #[derive(sqlx::FromRow, Debug, Clone)]
 pub struct CleanupSource {
     /// `media_source.id`。
@@ -27,10 +30,20 @@ pub struct CleanupSource {
     pub library_id: i64,
     /// 源的稳定身份 `media_source.uuid`。
     pub uuid: String,
-    /// 本地文件路径 `media_source.path`（非 NULL）。
-    pub path: String,
+    /// 本地目标位置 `media_source.path`（可空）。
+    pub path: Option<String>,
+    /// 远端目标位置 `media_source.remote_path`（可空，只参与快照匹配）。
+    pub remote_path: Option<String>,
     /// 扫描时记录的源名称 `media_source.name`。
     pub name: String,
+    /// 媒体源协议，只处理 `file` / `url` / `strm`。
+    pub protocol: String,
+    /// 来源视频或 `.strm` 文件的本地绝对规范路径（旧库可空）。
+    pub origin_path: Option<String>,
+    /// 来源文件修改时间（纳秒，旧库可空）。
+    pub origin_mtime_ns: Option<i64>,
+    /// 来源文件大小（字节，旧库可空）。
+    pub origin_size: Option<i64>,
 }
 
 /// 按方言选择显式写好的 SQL 版本：SQLite/PostgreSQL 用 `$n`，MySQL 用 `?`。
@@ -41,12 +54,13 @@ fn sql_for<'a>(dialect: Dialect, sqlite_pg: &'a str, mysql: &'a str) -> &'a str 
     }
 }
 
-/// 按 `id` 游标分页读取指定媒体库的本地文件源快照。
+/// 按 `id` 游标分页读取指定媒体库可参与清理的已知协议源快照。
 ///
-/// 只返回 `protocol = 'file'`、`path` 非 NULL 且所属条目仍挂在 `library_id` 下的
-/// 源；按 `media_source.id` 升序取 `id > after_id` 的前 `limit` 条。`limit <= 0`
-/// 返回空批。本函数只做本地源枚举（库归属经 `item` 关联确认）；条目是否仍可随
-/// 最后一源清理由 [`remove_if_unchanged`] 在事务内判定。
+/// 只返回所属条目仍挂在 `library_id` 下、协议属于 `file` / `url` / `strm`，且满足
+/// 「有 `origin_path`（新库来源记录）」或「`protocol='file'` 且 `path` 非 NULL（旧库
+/// 本地普通文件）」的源；旧库 `origin_path` 为 NULL 的远端 STRM 不进入列表。按
+/// `media_source.id` 升序取 `id > after_id` 的前 `limit` 条，`limit <= 0` 返回空批。
+/// 条目是否仍可随最后一源清理由 [`remove_if_unchanged`] 在事务内判定。
 ///
 /// # Errors
 ///
@@ -63,14 +77,22 @@ pub async fn list_local_sources(
     let sql = sql_for(
         db.dialect(),
         "SELECT ms.id AS id, ms.item_id AS item_id, i.library_id AS library_id, \
-                ms.uuid AS uuid, ms.path AS path, ms.name AS name \
+                ms.uuid AS uuid, ms.path AS path, ms.remote_path AS remote_path, \
+                ms.name AS name, ms.protocol AS protocol, ms.origin_path AS origin_path, \
+                ms.origin_mtime_ns AS origin_mtime_ns, ms.origin_size AS origin_size \
          FROM media_source ms JOIN item i ON i.id = ms.item_id \
-         WHERE i.library_id = $1 AND ms.protocol = 'file' AND ms.path IS NOT NULL \
+         WHERE i.library_id = $1 AND ms.protocol IN ('file', 'url', 'strm') \
+           AND (ms.origin_path IS NOT NULL \
+                OR (ms.protocol = 'file' AND ms.path IS NOT NULL)) \
            AND ms.id > $2 ORDER BY ms.id ASC LIMIT $3",
         "SELECT ms.id AS id, ms.item_id AS item_id, i.library_id AS library_id, \
-                ms.uuid AS uuid, ms.path AS path, ms.name AS name \
+                ms.uuid AS uuid, ms.path AS path, ms.remote_path AS remote_path, \
+                ms.name AS name, ms.protocol AS protocol, ms.origin_path AS origin_path, \
+                ms.origin_mtime_ns AS origin_mtime_ns, ms.origin_size AS origin_size \
          FROM media_source ms JOIN item i ON i.id = ms.item_id \
-         WHERE i.library_id = ? AND ms.protocol = 'file' AND ms.path IS NOT NULL \
+         WHERE i.library_id = ? AND ms.protocol IN ('file', 'url', 'strm') \
+           AND (ms.origin_path IS NOT NULL \
+                OR (ms.protocol = 'file' AND ms.path IS NOT NULL)) \
            AND ms.id > ? ORDER BY ms.id ASC LIMIT ?",
     );
     let rows = sqlx::query_as::<_, CleanupSource>(sql)
@@ -79,17 +101,18 @@ pub async fn list_local_sources(
         .bind(limit)
         .fetch_all(db.pool())
         .await
-        .context("按库列出本地媒体源失败")?;
+        .context("按库列出待清理媒体源失败")?;
     Ok(rows)
 }
 
-/// 仅当快照仍与数据库一致时，在同一事务内删除这一条本地源并做相应清理。
+/// 仅当快照仍与数据库一致时，在同一事务内删除这一条已知协议源并做相应清理。
 ///
 /// 事务内先执行带全部身份条件的 `DELETE media_source`：`id`、`item_id`、`uuid`、
-/// `name`、`path` 必须与快照一致，`protocol = 'file'`，且所属条目仍存在、仍在同一
-/// 媒体库（`library_id` 一致）、仍是非虚拟的 `movie` 或 `episode`。受影响行数不是
-/// 1 时返回 `Ok(false)`（事务随 `Transaction` 离开作用域自动回滚），不触碰字幕、
-/// 条目或其他源。
+/// `name`、`path`、`remote_path`、`protocol`、`origin_path`、`origin_mtime_ns`、
+/// `origin_size` 均须与快照一致（可空字段 NULL 安全比较），协议须为已知值，且所属
+/// 条目仍存在、仍在同一媒体库（`library_id` 一致）、仍是非虚拟的 `movie` 或
+/// `episode`。受影响行数不是 1 时返回 `Ok(false)`（事务随 `Transaction` 离开作用域
+/// 自动回滚），不触碰字幕、条目或其他源。
 ///
 /// 条件删除成功后，只清理这条源的 `external_subtitle`；随后直接执行带
 /// `NOT EXISTS` 的条件 `DELETE item`，由同一条语句裁决「无任何子节点、无任何剩余
@@ -109,20 +132,31 @@ pub async fn remove_if_unchanged(db: &Db, source: &CleanupSource) -> anyhow::Res
     let dialect = db.dialect();
     let mut tx = db.pool().begin().await.context("开启媒体源清理事务失败")?;
 
-    // 1. 在同一事务内重新校验源身份 + 库归属 + 真实 movie/episode，再条件删除源。
+    // 1. 在同一事务内以 NULL 安全方式复核完整快照、库归属与真实 movie/episode，再删源。
+    //    SQLite 与 PostgreSQL 共用 $n 占位符与 IS NOT DISTINCT FROM；MySQL 用 <=> 与 ?。
     let deleted_source = sqlx::query(sql_for(
         dialect,
         "DELETE FROM media_source \
-         WHERE id = $1 AND item_id = $2 AND uuid = $3 AND name = $4 AND path = $5 \
-           AND protocol = 'file' \
+         WHERE id = $1 AND item_id = $2 AND uuid = $3 AND name = $4 \
+           AND path IS NOT DISTINCT FROM $5 \
+           AND remote_path IS NOT DISTINCT FROM $6 \
+           AND protocol = $7 AND protocol IN ('file', 'url', 'strm') \
+           AND origin_path IS NOT DISTINCT FROM $8 \
+           AND origin_mtime_ns IS NOT DISTINCT FROM $9 \
+           AND origin_size IS NOT DISTINCT FROM $10 \
            AND EXISTS ( \
                SELECT 1 FROM item \
-               WHERE item.id = $6 AND item.library_id = $7 \
+               WHERE item.id = $11 AND item.library_id = $12 \
                  AND item.type IN ('movie', 'episode') AND item.is_virtual = FALSE \
            )",
         "DELETE FROM media_source \
-         WHERE id = ? AND item_id = ? AND uuid = ? AND name = ? AND path = ? \
-           AND protocol = 'file' \
+         WHERE id = ? AND item_id = ? AND uuid = ? AND name = ? \
+           AND path <=> ? \
+           AND remote_path <=> ? \
+           AND protocol = ? AND protocol IN ('file', 'url', 'strm') \
+           AND origin_path <=> ? \
+           AND origin_mtime_ns <=> ? \
+           AND origin_size <=> ? \
            AND EXISTS ( \
                SELECT 1 FROM item \
                WHERE item.id = ? AND item.library_id = ? \
@@ -133,14 +167,19 @@ pub async fn remove_if_unchanged(db: &Db, source: &CleanupSource) -> anyhow::Res
     .bind(source.item_id)
     .bind(&source.uuid)
     .bind(&source.name)
-    .bind(&source.path)
+    .bind(source.path.as_deref())
+    .bind(source.remote_path.as_deref())
+    .bind(&source.protocol)
+    .bind(source.origin_path.as_deref())
+    .bind(source.origin_mtime_ns)
+    .bind(source.origin_size)
     .bind(source.item_id)
     .bind(source.library_id)
     .execute(&mut *tx)
     .await
     .context("清理媒体源：条件删除 media_source 失败")?;
     if deleted_source.rows_affected() != 1 {
-        // 快照过期（源已删/被替换，或条目、库、协议、路径已变化）：什么都不改，
+        // 快照过期（源已删/被替换，或条目、库、目标/来源/协议/指纹已变化）：什么都不改，
         // 返回时 Transaction 自动回滚这条未命中任何行的删除。
         return Ok(false);
     }

@@ -15,7 +15,7 @@ mod person;
 mod shared;
 
 pub use item::{ItemDto, attach_media_sources, item_to_json};
-pub use media_source::{MediaSourceDto, MediaStreamDto, media_sources_json};
+pub use media_source::{MediaSourceDto, MediaStreamDto, media_sources_json, media_sources_json_all};
 pub use person::person_to_json;
 pub use shared::{GenreItemDto, ItemImageFlags, StudioDto};
 

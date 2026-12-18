@@ -8,10 +8,11 @@
 //! Scrape 阶段（stages/scrape.rs）是唯一消费者——pending 逐条走
 //! scrape_movie/scrape_tv（搜索）或 *_by_tmdb（按 ID 快路径）。
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tracing::info;
 
 use crate::nfo::Nfo;
+use crate::stores::insert;
 use crate::stores::item_store;
 use crate::stores::taxonomy_store;
 use crate::tmdb::{
@@ -727,6 +728,8 @@ impl Scanner {
         let seasons = detail.seasons.unwrap_or_default();
         let mut virtual_count = 0usize;
         let now = emrs_core::emby::format_time_now();
+        // 虚拟季/虚拟集都写 item.library_id（NOT NULL），从 series 一次取真实库 id。
+        let library_id = self.series_library_id(series_id).await?;
 
         for season in &seasons {
             if season.season_number == 0 {
@@ -747,24 +750,26 @@ impl Scanner {
                 None => {
                     let fallback = format!("Season {}", season.season_number);
                     let season_title = season.name.as_deref().unwrap_or(&fallback);
-                    sqlx::query(
+                    let new_season_id = insert::insert_returning_id(
+                        self.db.pool(),
+                        self.db.dialect(),
                         "INSERT INTO item (type, parent_id, library_id, scrape_status, title, \
                          season_number, is_virtual, created_at, updated_at) \
-                         VALUES ('season', ?, ?, 'scraped', ?, ?, 1, ?, ?)",
+                         VALUES ('season', $1, $2, 'scraped', $3, $4, TRUE, $5, $6) RETURNING id",
+                        "INSERT INTO item (type, parent_id, library_id, scrape_status, title, \
+                         season_number, is_virtual, created_at, updated_at) \
+                         VALUES ('season', ?, ?, 'scraped', ?, ?, TRUE, ?, ?)",
+                        |q| {
+                            q.bind(series_id)
+                                .bind(library_id)
+                                .bind(season_title)
+                                .bind(season.season_number)
+                                .bind(&now)
+                                .bind(&now)
+                        },
                     )
-                    .bind(series_id)
-                    .bind(self.series_library_id(series_id).await.unwrap_or(0))
-                    .bind(season_title)
-                    .bind(season.season_number)
-                    .bind(&now)
-                    .bind(&now)
-                    .execute(self.db.pool())
-                    .await?;
-                    let new_season_id = sqlx::query_scalar::<_, i64>(
-                        "SELECT id FROM item ORDER BY id DESC LIMIT 1",
-                    )
-                    .fetch_one(self.db.pool())
-                    .await?;
+                    .await
+                    .context("插入虚拟季 item 失败")?;
 
                     if let Some(poster) = season.poster_path.as_deref().filter(|s| !s.is_empty()) {
                         let url = format!("https://image.tmdb.org/t/p/w500{poster}");
@@ -775,12 +780,13 @@ impl Scanner {
                         Ok(sd) => {
                             for ep in &sd.episodes {
                                 self.create_virtual_episode(
+                                    library_id,
                                     new_season_id,
                                     season.season_number,
                                     ep,
                                     &now,
                                 )
-                                .await;
+                                .await?;
                                 virtual_count += 1;
                             }
                         }
@@ -807,12 +813,13 @@ impl Scanner {
                     for ep in &sd.episodes {
                         if !existing_eps.contains(&ep.episode_number) {
                             self.create_virtual_episode(
+                                library_id,
                                 season_item_id,
                                 season.season_number,
                                 ep,
                                 &now,
                             )
-                            .await;
+                            .await?;
                             virtual_count += 1;
                         }
                     }
@@ -840,48 +847,47 @@ impl Scanner {
     /// 创建单个虚拟集 item。
     async fn create_virtual_episode(
         &self,
+        library_id: i64,
         season_item_id: i64,
         season_number: i64,
         ep: &EpisodeBrief,
         now: &str,
-    ) {
+    ) -> Result<()> {
         let title = ep.name.as_deref().unwrap_or("Unknown Episode");
-        let _ = sqlx::query(
-            "INSERT INTO item (type, parent_id, scrape_status, title, \
+        let new_ep_id = insert::insert_returning_id(
+            self.db.pool(),
+            self.db.dialect(),
+            "INSERT INTO item (type, parent_id, library_id, scrape_status, title, \
              season_number, episode_number, is_virtual, date_air, description, runtime, \
-             community_rating, \
-             created_at, updated_at) \
-             VALUES ('episode', ?, 'scraped', ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)",
+             community_rating, created_at, updated_at) \
+             VALUES ('episode', $1, $2, 'scraped', $3, $4, $5, TRUE, $6, $7, $8, $9, $10, $11) \
+             RETURNING id",
+            "INSERT INTO item (type, parent_id, library_id, scrape_status, title, \
+             season_number, episode_number, is_virtual, date_air, description, runtime, \
+             community_rating, created_at, updated_at) \
+             VALUES ('episode', ?, ?, 'scraped', ?, ?, ?, TRUE, ?, ?, ?, ?, ?, ?)",
+            |q| {
+                q.bind(season_item_id)
+                    .bind(library_id)
+                    .bind(title)
+                    .bind(season_number)
+                    .bind(ep.episode_number)
+                    .bind(ep.air_date.as_deref())
+                    .bind(ep.overview.as_deref())
+                    .bind(ep.runtime.map(|r| r * 60))
+                    .bind(ep.vote_average)
+                    .bind(now)
+                    .bind(now)
+            },
         )
-        .bind(season_item_id)
-        .bind(title)
-        .bind(season_number)
-        .bind(ep.episode_number)
-        .bind(ep.air_date.as_deref())
-        .bind(ep.overview.as_deref())
-        .bind(ep.runtime.map(|r| r * 60))
-        .bind(ep.vote_average)
-        .bind(now)
-        .bind(now)
-        .execute(self.db.pool())
-        .await;
+        .await
+        .context("插入虚拟单集 item 失败")?;
 
         if let Some(still) = ep.still_path.as_deref().filter(|s| !s.is_empty()) {
-            let new_ep_id: Option<i64> = sqlx::query_scalar::<_, i64>(
-                "SELECT id FROM item WHERE parent_id = ? AND type = 'episode' \
-                 AND episode_number = ? AND is_virtual = 1 ORDER BY id DESC LIMIT 1",
-            )
-            .bind(season_item_id)
-            .bind(ep.episode_number)
-            .fetch_optional(self.db.pool())
-            .await
-            .ok()
-            .flatten();
-            if let Some(ep_id) = new_ep_id {
-                let url = format!("https://image.tmdb.org/t/p/w500{still}");
-                self.attach_image(ep_id, "primary", &url).await;
-            }
+            let url = format!("https://image.tmdb.org/t/p/w500{still}");
+            self.attach_image(new_ep_id, "primary", &url).await;
         }
+        Ok(())
     }
 
     /// 虚拟条目实体化：当本地文件命中同 (parent_id, episode_number) 的虚拟行时，
@@ -923,15 +929,13 @@ impl Scanner {
         }
     }
 
-    /// 查 item 的 library_id（用于虚拟季创建）。
+    /// 查 item 的 library_id（虚拟季/虚拟集创建共用；series 不存在时报错）。
     async fn series_library_id(&self, series_id: i64) -> Result<i64> {
-        Ok(
-            sqlx::query_scalar::<_, i64>("SELECT library_id FROM item WHERE id = ?")
-                .bind(series_id)
-                .fetch_optional(self.db.pool())
-                .await?
-                .unwrap_or(0),
-        )
+        sqlx::query_scalar::<_, i64>("SELECT library_id FROM item WHERE id = ?")
+            .bind(series_id)
+            .fetch_optional(self.db.pool())
+            .await?
+            .with_context(|| format!("series 不存在或缺少 library_id: {series_id}"))
     }
 
     /// upsert genre 规范行（按 tmdb_id 幂等），返回 genre.id。委托 [`taxonomy_store`]。
@@ -1112,22 +1116,30 @@ impl Scanner {
                 && row.deathday.is_none();
             return (row.id, needs_enrich);
         }
-        let _ = sqlx::query(
+        let new_id = match insert::insert_returning_id(
+            self.db.pool(),
+            self.db.dialect(),
+            "INSERT INTO people (tmdb_id, name, original_name, gender, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
             "INSERT INTO people (tmdb_id, name, original_name, gender, created_at, updated_at) \
              VALUES (?, ?, ?, ?, ?, ?)",
+            |q| {
+                q.bind(&tmdb_id_str)
+                    .bind(name)
+                    .bind(original_name)
+                    .bind(gender.unwrap_or(0))
+                    .bind(now)
+                    .bind(now)
+            },
         )
-        .bind(&tmdb_id_str)
-        .bind(name)
-        .bind(original_name)
-        .bind(gender.unwrap_or(0))
-        .bind(now)
-        .bind(now)
-        .execute(self.db.pool())
-        .await;
-        let new_id = sqlx::query_scalar::<_, i64>("SELECT id FROM people ORDER BY id DESC LIMIT 1")
-            .fetch_one(self.db.pool())
-            .await
-            .unwrap_or(0);
+        .await
+        {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::warn!(tmdb_person_id = tmdb_id, error = %e, "插入 people 失败");
+                0
+            }
+        };
         (new_id, new_id > 0)
     }
 
@@ -1250,7 +1262,13 @@ fn emby_crew_role(job: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::emby_crew_role;
+    use std::sync::Arc;
+
+    use emrs_core::config::StorageConfig;
+
+    use super::{Scanner, emby_crew_role};
+    use crate::db::Db;
+    use crate::tmdb::EpisodeBrief;
 
     #[test]
     fn crew_role_maps_known_jobs() {
@@ -1273,5 +1291,66 @@ mod tests {
         assert_eq!(emby_crew_role("Editor"), "");
         assert_eq!(emby_crew_role("Cinematography"), "");
         assert_eq!(emby_crew_role(""), "");
+    }
+
+    /// 虚拟集 INSERT 必须带 `library_id` 且 `is_virtual` 用 TRUE；挂图必须使用
+    /// RETURNING 返回的本次真实 id（不被 AFTER INSERT 干扰行带偏）。
+    #[tokio::test]
+    async fn virtual_episode_inserts_library_and_uses_returned_id() {
+        let db = Arc::new(
+            Db::connect(&StorageConfig {
+                dsn: "sqlite::memory:".into(),
+                max_connections: 1,
+            })
+            .await
+            .unwrap(),
+        );
+        db.migrate().await.unwrap();
+        for sql in [
+            "INSERT INTO library (id, name, collection_type) VALUES (1, 'lib', 'tvshows')",
+            "INSERT INTO item (id, type, library_id, title) VALUES (1, 'series', 1, 'Show')",
+            "INSERT INTO item (id, type, parent_id, library_id, title, season_number) \
+             VALUES (2, 'season', 1, 1, 'Season 1', 1)",
+            "CREATE TRIGGER inject_item AFTER INSERT ON item WHEN NEW.title <> 'decoy' \
+             BEGIN INSERT INTO item (type, parent_id, library_id, title) \
+                   VALUES ('movie', NULL, NEW.library_id, 'decoy'); END",
+        ] {
+            sqlx::query(sql).execute(db.pool()).await.unwrap();
+        }
+        let ep = EpisodeBrief {
+            id: 99,
+            episode_number: 1,
+            name: Some("Pilot".to_string()),
+            still_path: Some("/still.jpg".to_string()),
+            ..Default::default()
+        };
+        Scanner::new(db.clone(), String::new())
+            .create_virtual_episode(1, 2, 1, &ep, "2026-01-01T00:00:00.000Z")
+            .await
+            .unwrap();
+
+        let (id, lib, virt): (i64, i64, i64) = sqlx::query_as(
+            "SELECT id, library_id, is_virtual FROM item \
+             WHERE type = 'episode' AND parent_id = 2 AND title = 'Pilot'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            (lib, virt),
+            (1, 1),
+            "虚拟集必须写入 library_id 与 is_virtual=1"
+        );
+        let img_parent: i64 = sqlx::query_scalar(
+            "SELECT parent_id FROM item_image \
+             WHERE parent_type = 'item' AND image_type = 'primary'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            img_parent, id,
+            "海报必须挂在 RETURNING 返回的真实虚拟集 id 上"
+        );
     }
 }
