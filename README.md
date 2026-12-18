@@ -137,3 +137,30 @@ chmod +x emrs-v0.1.0-x86_64-unknown-linux-musl
 - **图片** `http.image_proxy`：默认 `false` 时返回 **308** 到图片原始 URL（缩放参数不生效）；设为 `true` 时由本机下载并直接返回图片字节。
 - **后台流水线**为三阶段：Scan（扫描落库）→ Probe（探测流信息）→ Scrape（刮削元数据）。
 - **已移除且不再生效的旧字段**：`cache.default_ttl_secs`、`cloud.drivers`。旧 `emrs.yml` 中保留这些字段仍可正常加载（解析时忽略），无需手工删除，但修改它们不会产生任何效果。
+
+## 开发、构建与测试
+
+最低支持 **Rust 1.88**（由 `Cargo.toml` 的 `rust-version` 声明，CI 另用 1.88 全目标检查）。本地在仓库根目录执行，依赖锁文件已提交：
+
+```bash
+cargo build --workspace --locked
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+```
+
+`.github/workflows/ci.yml` 对普通 push/PR 在 Ubuntu 和 Windows 上跑构建、全部测试和严格 Clippy，并验证最低工具链；它不发布产物，也不会触发 Release。实际发布由 tag 或手工触发的 `.github/workflows/release.yml` 负责。
+
+## 数据库与删除保护
+
+- 默认数据库为工作目录下的 SQLite（`sqlite://data/emrs.db?mode=rwc`），完整业务回归也以 SQLite 为准。
+- MySQL / PostgreSQL 的驱动与三方言迁移仍保留，可在 `storage.dsn` 配置。它们需要**专用空测试库**才能做真实验收：
+
+  ```powershell
+  $env:EMRS_TEST_MYSQL_URL='mysql://user:pass@host:3306/专用的空测试库'
+  cargo test -p emrs-infra --test db_migrate --locked -- --ignored mysql_migrate_and_smoke
+  $env:EMRS_TEST_PG_URL='postgres://user:pass@host:5432/专用的空测试库'
+  cargo test -p emrs-infra --test db_migrate --locked -- --ignored postgres_migrate_and_smoke
+  ```
+
+  普通 `cargo test` 不运行这两项，也不会把它们计为通过。当前自动化环境没有隔离的 MySQL/PostgreSQL 实例，因此两者仅完成了迁移与写入代码的静态复核，未做实库验收；另需注意 SQLx `Any` 不会替 PostgreSQL 重写 `?` 占位符，也不自动统一布尔和时间戳类型，非 SQLite 的完整业务路径仍需逐项验证，切勿把 SQLite 通过当作三方言通过。
+- 删除保护：只为本轮扫描成功且无错误的库清理；挂载根必须仍可读并至少有一个可读常规文件作见证。候选缺失要经过两次独立确认并等待宽限期（`pipeline.delete_grace_secs`，默认 86400 秒）才清理；全挂载消失、读异常或文件变化会重新计时。最终删除使用条件事务，快照、来源、目标或归属变化会拒绝写入；仅最后一个来源删除后才清理条目，其它版本的来源和用户数据不受影响。

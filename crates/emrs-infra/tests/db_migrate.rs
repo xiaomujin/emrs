@@ -1,12 +1,20 @@
 //! 三方言迁移集成测试。
 //!
 //! - sqlite：始终运行（临时文件库）
-//! - mysql / postgres：设置 `EMRS_TEST_MYSQL_URL` / `EMRS_TEST_PG_URL` 时运行
-//!   （docker 速起：
+//! - mysql / postgres：标记为 ignored，普通 `cargo test` 不会把它们计作通过；需提供隔离的
+//!   空测试库并显式运行（docker 速起：
 //!   `docker run -d -p 3306:3306 -e MYSQL_DATABASE=emrs_test -e MYSQL_ROOT_PASSWORD=root mysql:8`
 //!   `docker run -d -p 5432:5432 -e POSTGRES_DB=emrs_test -e POSTGRES_PASSWORD=root postgres:16`）
+//!   ```text
+//!   $env:EMRS_TEST_MYSQL_URL='mysql://root:root@127.0.0.1:3306/emrs_test'
+//!   cargo test -p emrs-infra --test db_migrate --locked -- --ignored mysql_migrate_and_smoke
+//!   $env:EMRS_TEST_PG_URL='postgres://postgres:root@127.0.0.1:5432/emrs_test'
+//!   cargo test -p emrs-infra --test db_migrate --locked -- --ignored postgres_migrate_and_smoke
+//!   ```
+//!   直接 `--ignored` 运行而环境变量缺失会明确失败；不会擅自连接默认地址或用户的普通数据库。
 //!
-//! 注意：mysql/pg 测试库必须为空库或可重复迁移库（Migrator 依赖 `_sqlx_migrations` 幂等）。
+//! 注意：mysql/pg 测试库必须是专用空库或可重复迁移的测试库；测试会写入并清理一条
+//! `app_setting` 冒烟记录。当前自动化环境没有这两种数据库，不能据此声称实库通过。
 
 use std::borrow::Cow;
 
@@ -27,7 +35,7 @@ const MIGRATIONS: &[&str] = &[
     "0008_scan_batch",
 ];
 
-/// 建表总数（20 张业务表 + `_sqlx_migrations` 元数据表）。
+/// 普通表总数（20 张业务表 + `_sqlx_migrations` 元数据表；不计分区子表）。
 const EXPECTED_TABLES: i64 = 21;
 
 fn tmp_sqlite_dsn(tag: &str) -> String {
@@ -119,7 +127,7 @@ async fn run_acceptance(dsn: &str, dialect: Dialect) {
     db.migrate().await.unwrap();
     db.ping().await.unwrap();
 
-    // 表数量：三方言均含 _sqlx_migrations（sqlite 的内部表已排除）
+    // 表数量：三方言均含 _sqlx_migrations；MySQL 去重分区行，PG 排除分区子表。
     let count = db.tables_count().await.unwrap();
     assert_eq!(count, EXPECTED_TABLES, "{dialect:?} 建表数量不符");
 
@@ -150,18 +158,52 @@ async fn run_acceptance(dsn: &str, dialect: Dialect) {
         .await
         .unwrap();
 
-    // 冒烟：任意业务 SQL 走 Any 池（? 占位符）
-    sqlx::query("INSERT INTO \"user\" (username, password_hash) VALUES (?, ?)")
-        .bind("alice")
-        .bind("x")
+    // 冒烟：普通业务写入/读取。占位符按方言显式选取（sqlx Any 不会为 PG 重写 `?`），
+    // 避开保留字表名和固定用户名冲突；同一测试库重复运行也保持幂等。
+    let placeholder = |ordinal: usize| match dialect {
+        Dialect::Postgres => format!("${ordinal}"),
+        Dialect::Sqlite | Dialect::Mysql => "?".to_string(),
+    };
+    let key_col = match dialect {
+        Dialect::Mysql => "`key`",
+        Dialect::Sqlite | Dialect::Postgres => "\"key\"",
+    };
+    let marker = "migration-smoke";
+    let delete_sql = format!(
+        "DELETE FROM app_setting WHERE {key_col} = {}",
+        placeholder(1)
+    );
+    sqlx::query(&delete_sql)
+        .bind(marker)
         .execute(db.pool())
         .await
         .unwrap();
-    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM \"user\"")
+    let insert_sql = format!(
+        "INSERT INTO app_setting ({key_col}, value) VALUES ({}, {})",
+        placeholder(1),
+        placeholder(2)
+    );
+    sqlx::query(&insert_sql)
+        .bind(marker)
+        .bind("ok")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let count_sql = format!(
+        "SELECT COUNT(*) FROM app_setting WHERE {key_col} = {}",
+        placeholder(1)
+    );
+    let (n,): (i64,) = sqlx::query_as(&count_sql)
+        .bind(marker)
         .fetch_one(db.pool())
         .await
         .unwrap();
     assert_eq!(n, 1);
+    sqlx::query(&delete_sql)
+        .bind(marker)
+        .execute(db.pool())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -169,21 +211,23 @@ async fn sqlite_migrate_and_smoke() {
     run_acceptance(&tmp_sqlite_dsn("sqlite"), Dialect::Sqlite).await;
 }
 
+/// 需要专用隔离 MySQL 测试库与 `EMRS_TEST_MYSQL_URL`；普通运行只记为 ignored。
 #[tokio::test]
+#[ignore = "需要设置 EMRS_TEST_MYSQL_URL 指向专用空测试库，并使用 --ignored 显式运行"]
 async fn mysql_migrate_and_smoke() {
-    let Ok(dsn) = std::env::var("EMRS_TEST_MYSQL_URL") else {
-        eprintln!("跳过：未设置 EMRS_TEST_MYSQL_URL");
-        return;
-    };
+    let dsn = std::env::var("EMRS_TEST_MYSQL_URL")
+        .expect("明确选择了 MySQL 验收但未设置 EMRS_TEST_MYSQL_URL（必须是专用空测试库）");
+    assert!(!dsn.trim().is_empty(), "EMRS_TEST_MYSQL_URL 不得为空");
     run_acceptance(&dsn, Dialect::Mysql).await;
 }
 
+/// 需要专用隔离 PostgreSQL 测试库与 `EMRS_TEST_PG_URL`；普通运行只记为 ignored。
 #[tokio::test]
+#[ignore = "需要设置 EMRS_TEST_PG_URL 指向专用空测试库，并使用 --ignored 显式运行"]
 async fn postgres_migrate_and_smoke() {
-    let Ok(dsn) = std::env::var("EMRS_TEST_PG_URL") else {
-        eprintln!("跳过：未设置 EMRS_TEST_PG_URL");
-        return;
-    };
+    let dsn = std::env::var("EMRS_TEST_PG_URL")
+        .expect("明确选择了 PostgreSQL 验收但未设置 EMRS_TEST_PG_URL（必须是专用空测试库）");
+    assert!(!dsn.trim().is_empty(), "EMRS_TEST_PG_URL 不得为空");
     run_acceptance(&dsn, Dialect::Postgres).await;
 }
 

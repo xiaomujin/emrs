@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use emrs_core::query::{ItemQuery, ItemType, normalize_limit, normalize_start};
 
 use super::{ItemRow, ItemsResult, ResumeEntry, ResumeResult};
-use crate::db::Db;
+use crate::db::{Db, Dialect};
 
 use std::collections::HashMap;
 
@@ -91,7 +91,7 @@ pub async fn reset_stale_scraping(db: &Db) -> Result<u64> {
 
 // ---------------------------------------------------------------------------
 // item 链接表写路径（item_genre / item_people / item_studio / item_tag）。
-// 均 `INSERT OR IGNORE`（重复关联跳过），失败静默忽略（语义与迁移前逐字一致）。
+// 重复关联跳过，其它数据库错误返回 `Err`（不再静默忽略）。
 // ---------------------------------------------------------------------------
 
 /// 重抓前清空某 item 的既有 people 关联（失败向上传播，与原 `?` 语义一致）。
@@ -103,41 +103,151 @@ pub async fn clear_item_people(db: &Db, item_id: i64) -> Result<()> {
     Ok(())
 }
 
-/// 幂等关联 item → genre。
-pub async fn link_genre(db: &Db, item_id: i64, genre_id: i64) {
-    let _ = sqlx::query("INSERT OR IGNORE INTO item_genre (item_id, genre_id) VALUES (?, ?)")
+/// `item_genre` 关联插入 SQL：三方言都只忽略主键重复，不吞其它约束/数据错误。
+fn link_genre_sql(dialect: Dialect) -> &'static str {
+    match dialect {
+        Dialect::Sqlite => {
+            "INSERT INTO item_genre (item_id, genre_id) VALUES (?, ?) \
+             ON CONFLICT (item_id, genre_id) DO NOTHING"
+        }
+        Dialect::Mysql => {
+            "INSERT INTO item_genre (item_id, genre_id) VALUES (?, ?) \
+             ON DUPLICATE KEY UPDATE item_id = item_id"
+        }
+        Dialect::Postgres => {
+            "INSERT INTO item_genre (item_id, genre_id) VALUES ($1, $2) \
+             ON CONFLICT (item_id, genre_id) DO NOTHING"
+        }
+    }
+}
+
+/// `item_studio` 关联插入 SQL：重复主键跳过且不改写旧 `sort_order`。
+fn link_studio_sql(dialect: Dialect) -> &'static str {
+    match dialect {
+        Dialect::Sqlite => {
+            "INSERT INTO item_studio (item_id, studio_id, sort_order) VALUES (?, ?, ?) \
+             ON CONFLICT (item_id, studio_id) DO NOTHING"
+        }
+        Dialect::Mysql => {
+            "INSERT INTO item_studio (item_id, studio_id, sort_order) VALUES (?, ?, ?) \
+             ON DUPLICATE KEY UPDATE item_id = item_id"
+        }
+        Dialect::Postgres => {
+            "INSERT INTO item_studio (item_id, studio_id, sort_order) VALUES ($1, $2, $3) \
+             ON CONFLICT (item_id, studio_id) DO NOTHING"
+        }
+    }
+}
+
+/// `item_tag` 关联插入 SQL：重复主键跳过且不改写旧 `sort_order`。
+fn link_tag_sql(dialect: Dialect) -> &'static str {
+    match dialect {
+        Dialect::Sqlite => {
+            "INSERT INTO item_tag (item_id, tag_id, sort_order) VALUES (?, ?, ?) \
+             ON CONFLICT (item_id, tag_id) DO NOTHING"
+        }
+        Dialect::Mysql => {
+            "INSERT INTO item_tag (item_id, tag_id, sort_order) VALUES (?, ?, ?) \
+             ON DUPLICATE KEY UPDATE item_id = item_id"
+        }
+        Dialect::Postgres => {
+            "INSERT INTO item_tag (item_id, tag_id, sort_order) VALUES ($1, $2, $3) \
+             ON CONFLICT (item_id, tag_id) DO NOTHING"
+        }
+    }
+}
+
+/// `item_people` 关联插入 SQL：主键 `(item_id, people_id, role)` 重复时跳过且不改旧角色名/排序。
+fn link_person_sql(dialect: Dialect) -> &'static str {
+    match dialect {
+        Dialect::Sqlite => {
+            "INSERT INTO item_people \
+             (item_id, people_id, role, character_name, sort_order) VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT (item_id, people_id, role) DO NOTHING"
+        }
+        Dialect::Mysql => {
+            "INSERT INTO item_people \
+             (item_id, people_id, role, character_name, sort_order) VALUES (?, ?, ?, ?, ?) \
+             ON DUPLICATE KEY UPDATE item_id = item_id"
+        }
+        Dialect::Postgres => {
+            "INSERT INTO item_people \
+             (item_id, people_id, role, character_name, sort_order) VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (item_id, people_id, role) DO NOTHING"
+        }
+    }
+}
+
+/// 幂等关联 item → genre（重复主键跳过，其它错误返回）。
+///
+/// 冲突处理按方言显式选择：SQLite/PostgreSQL 用
+/// `INSERT ... ON CONFLICT (item_id, genre_id) DO NOTHING`，MySQL 用
+/// `ON DUPLICATE KEY UPDATE item_id = item_id`（无副作用），均不会吞掉 CHECK 等其它错误。
+///
+/// # Errors
+///
+/// 数据库执行失败时返回错误（重复关联仍按旧语义跳过）。
+pub async fn link_genre(db: &Db, item_id: i64, genre_id: i64) -> Result<()> {
+    sqlx::query(link_genre_sql(db.dialect()))
         .bind(item_id)
         .bind(genre_id)
         .execute(db.pool())
-        .await;
+        .await
+        .context("link genre")?;
+    Ok(())
 }
 
-/// 幂等关联 item → studio（带排序）。
-pub async fn link_studio(db: &Db, item_id: i64, studio_id: i64, sort_order: i64) {
-    let _ = sqlx::query(
-        "INSERT OR IGNORE INTO item_studio (item_id, studio_id, sort_order) VALUES (?, ?, ?)",
-    )
-    .bind(item_id)
-    .bind(studio_id)
-    .bind(sort_order)
-    .execute(db.pool())
-    .await;
+/// 幂等关联 item → studio（带排序；重复主键跳过，不覆盖旧 `sort_order`）。
+///
+/// 冲突处理按方言显式选择：SQLite/PostgreSQL 用
+/// `INSERT ... ON CONFLICT (item_id, studio_id) DO NOTHING`，MySQL 用
+/// `ON DUPLICATE KEY UPDATE item_id = item_id`（无副作用，不覆盖旧 `sort_order`）。
+///
+/// # Errors
+///
+/// 数据库执行失败时返回错误（重复关联仍按旧语义跳过）。
+pub async fn link_studio(db: &Db, item_id: i64, studio_id: i64, sort_order: i64) -> Result<()> {
+    sqlx::query(link_studio_sql(db.dialect()))
+        .bind(item_id)
+        .bind(studio_id)
+        .bind(sort_order)
+        .execute(db.pool())
+        .await
+        .context("link studio")?;
+    Ok(())
 }
 
-/// 幂等关联 item → tag（带排序）。
-pub async fn link_tag(db: &Db, item_id: i64, tag_id: i64, sort_order: i64) {
-    let _ = sqlx::query(
-        "INSERT OR IGNORE INTO item_tag (item_id, tag_id, sort_order) VALUES (?, ?, ?)",
-    )
-    .bind(item_id)
-    .bind(tag_id)
-    .bind(sort_order)
-    .execute(db.pool())
-    .await;
+/// 幂等关联 item → tag（带排序；重复主键跳过，不覆盖旧 `sort_order`）。
+///
+/// 冲突处理按方言显式选择：SQLite/PostgreSQL 用
+/// `INSERT ... ON CONFLICT (item_id, tag_id) DO NOTHING`，MySQL 用
+/// `ON DUPLICATE KEY UPDATE item_id = item_id`（无副作用，不覆盖旧 `sort_order`）。
+///
+/// # Errors
+///
+/// 数据库执行失败时返回错误（重复关联仍按旧语义跳过）。
+pub async fn link_tag(db: &Db, item_id: i64, tag_id: i64, sort_order: i64) -> Result<()> {
+    sqlx::query(link_tag_sql(db.dialect()))
+        .bind(item_id)
+        .bind(tag_id)
+        .bind(sort_order)
+        .execute(db.pool())
+        .await
+        .context("link tag")?;
+    Ok(())
 }
 
 /// 幂等关联 item → person。`role` / `character_name` 由调用方决定（cast：role="Actor"、
 /// character=角色名；crew：role=映射角色、character=None）。
+///
+/// 主键 `(item_id, people_id, role)` 冲突时跳过，不覆盖旧角色名与排序。
+/// 冲突处理按方言显式选择：SQLite/PostgreSQL 用
+/// `INSERT ... ON CONFLICT (item_id, people_id, role) DO NOTHING`，MySQL 用
+/// `ON DUPLICATE KEY UPDATE item_id = item_id`（无副作用，不覆盖旧角色名/排序）。
+///
+/// # Errors
+///
+/// 数据库执行失败时返回错误（重复关联仍按旧语义跳过）。
 pub async fn link_person(
     db: &Db,
     item_id: i64,
@@ -145,18 +255,17 @@ pub async fn link_person(
     role: &str,
     character: Option<&str>,
     sort_order: i64,
-) {
-    let _ = sqlx::query(
-        "INSERT OR IGNORE INTO item_people (item_id, people_id, role, character_name, sort_order) \
-         VALUES (?, ?, ?, ?, ?)",
-    )
-    .bind(item_id)
-    .bind(people_id)
-    .bind(role)
-    .bind(character)
-    .bind(sort_order)
-    .execute(db.pool())
-    .await;
+) -> Result<()> {
+    sqlx::query(link_person_sql(db.dialect()))
+        .bind(item_id)
+        .bind(people_id)
+        .bind(role)
+        .bind(character)
+        .bind(sort_order)
+        .execute(db.pool())
+        .await
+        .context("link person")?;
+    Ok(())
 }
 
 /// Movie/Series 列（无 media_source JOIN，folder 项不带媒体源）。
@@ -168,9 +277,9 @@ const FOLDER_COLS: &str = "i.id, i.library_id AS library_id, \
     NULL AS container, NULL AS file_second, \
     NULL AS uuid, NULL AS name, NULL AS path_type, NULL AS path_url, \
     COALESCE(uid.playback_position_ticks, 0) / 10000 AS play_ms, \
-    COALESCE(uid.played, 0) AS is_complete, \
+    CASE WHEN uid.played THEN 1 ELSE 0 END AS is_complete, \
     COALESCE(uid.play_count, 0) AS play_count, \
-    COALESCE(uid.is_favorite, 0) AS is_favorite, \
+    CASE WHEN uid.is_favorite THEN 1 ELSE 0 END AS is_favorite, \
     i.season_number, i.episode_number, \
     i.is_virtual AS is_virtual, \
     NULL AS series_id, NULL AS series_name, NULL AS season_id, NULL AS season_name, \
@@ -244,9 +353,9 @@ pub async fn get_season(db: &Db, season_id: i64, user_id: i64) -> Result<Option<
                 NULL AS container, NULL AS file_second, \
                 NULL AS uuid, NULL AS name, NULL AS path_type, NULL AS path_url, \
                 0 AS play_ms, \
-                COALESCE(uid.played, 0) AS is_complete, \
+                CASE WHEN uid.played THEN 1 ELSE 0 END AS is_complete, \
                 COALESCE(uid.play_count, 0) AS play_count, \
-                COALESCE(uid.is_favorite, 0) AS is_favorite, \
+                CASE WHEN uid.is_favorite THEN 1 ELSE 0 END AS is_favorite, \
                 i.season_number, NULL AS episode_number, \
                 i.is_virtual AS is_virtual, \
                 series_item.id AS series_id, series_item.title AS series_name, \
@@ -433,7 +542,7 @@ async fn series_rep_seeds(db: &Db, user_id: i64, scope: ResumeScope) -> Result<V
            WHERE (COALESCE(rep.season_number, 2147483647) > a.anchor_season \
                   OR (COALESCE(rep.season_number, 2147483647) = a.anchor_season \
                       AND COALESCE(rep.episode_number, 2147483647) >= a.anchor_episode)) \
-             AND (uid.id IS NULL OR uid.played = 0){rep_filter} \
+             AND (uid.id IS NULL OR uid.played = FALSE){rep_filter} \
          ) \
          SELECT rep_id, recency FROM candidates WHERE rn = 1 \
          ORDER BY recency DESC, rep_id DESC"
@@ -465,7 +574,7 @@ async fn resume_movie_seeds(db: &Db, user_id: i64, scope: ResumeScope) -> Result
     let sql = format!(
         "SELECT i.id, COALESCE(uid.last_played_date, uid.updated_at) AS recency \
          FROM user_item_data uid JOIN item i ON i.id = uid.item_id \
-         WHERE uid.user_id = ? AND uid.play_count > 0 AND uid.played = 0 AND i.type = 'movie'{scope_sql} \
+         WHERE uid.user_id = ? AND uid.play_count > 0 AND uid.played = FALSE AND i.type = 'movie'{scope_sql} \
          ORDER BY recency DESC, i.id DESC"
     );
     let mut q = sqlx::query_as::<_, (i64, String)>(&sql).bind(user_id);
@@ -740,7 +849,7 @@ pub async fn list_active_sessions(db: &Db, user_id: i64) -> Result<Vec<ItemRow>>
         "SELECT {FOLDER_COLS} \
          FROM item i \
          JOIN user_item_data uid ON uid.item_id = i.id AND uid.user_id = ? \
-         WHERE uid.play_count > 0 AND uid.played = 0 \
+         WHERE uid.play_count > 0 AND uid.played = FALSE \
            AND COALESCE(uid.playback_position_ticks, 0) > 0 \
            AND i.type IN ('movie', 'episode') \
          ORDER BY uid.updated_at DESC LIMIT 20"
@@ -900,7 +1009,7 @@ async fn next_up_in_current_season(
          JOIN item season ON season.id = ep.parent_id \
          LEFT JOIN user_item_data uid ON uid.item_id = ep.id AND uid.user_id = ? \
          WHERE ep.type = 'episode' AND ep.is_virtual = 0 AND season.parent_id = ? \
-           AND (uid.id IS NULL OR uid.played = 0) \
+           AND (uid.id IS NULL OR uid.played = FALSE) \
          ORDER BY ep.season_number, ep.episode_number, ep.id",
     )
     .bind(user_id)
@@ -1085,7 +1194,7 @@ async fn count_episodes_batch(
     let sql = if series_mode {
         format!(
             "SELECT season.parent_id, COUNT(*) AS total, \
-                    COUNT(CASE WHEN uid.id IS NULL OR uid.played = 0 THEN 1 END) AS unplayed \
+                    COUNT(CASE WHEN uid.id IS NULL OR uid.played = FALSE THEN 1 END) AS unplayed \
              FROM item ep \
              JOIN item season ON season.id = ep.parent_id \
              LEFT JOIN user_item_data uid ON uid.item_id = ep.id AND uid.user_id = ? \
@@ -1096,7 +1205,7 @@ async fn count_episodes_batch(
     } else {
         format!(
             "SELECT ep.parent_id, COUNT(*) AS total, \
-                    COUNT(CASE WHEN uid.id IS NULL OR uid.played = 0 THEN 1 END) AS unplayed \
+                    COUNT(CASE WHEN uid.id IS NULL OR uid.played = FALSE THEN 1 END) AS unplayed \
              FROM item ep \
              LEFT JOIN user_item_data uid ON uid.item_id = ep.id AND uid.user_id = ? \
              WHERE ep.type = 'episode' \
@@ -1258,4 +1367,54 @@ pub async fn list_similar(db: &Db, user_id: i64, item_id: i64, limit: i64) -> Re
         total: items.len() as i64,
         items,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_sql_only_ignores_primary_key_conflicts() {
+        let cases = [
+            (
+                link_genre_sql(Dialect::Sqlite),
+                link_genre_sql(Dialect::Mysql),
+                link_genre_sql(Dialect::Postgres),
+                "(item_id, genre_id)",
+            ),
+            (
+                link_studio_sql(Dialect::Sqlite),
+                link_studio_sql(Dialect::Mysql),
+                link_studio_sql(Dialect::Postgres),
+                "(item_id, studio_id)",
+            ),
+            (
+                link_tag_sql(Dialect::Sqlite),
+                link_tag_sql(Dialect::Mysql),
+                link_tag_sql(Dialect::Postgres),
+                "(item_id, tag_id)",
+            ),
+            (
+                link_person_sql(Dialect::Sqlite),
+                link_person_sql(Dialect::Mysql),
+                link_person_sql(Dialect::Postgres),
+                "(item_id, people_id, role)",
+            ),
+        ];
+        for (sqlite, mysql, pg, key) in cases {
+            let conflict = format!("ON CONFLICT {key} DO NOTHING");
+            assert!(sqlite.contains(conflict.as_str()), "{sqlite}");
+            assert!(!sqlite.contains("INSERT OR IGNORE"), "{sqlite}");
+            assert!(!sqlite.contains('$'), "{sqlite}");
+            assert!(
+                mysql.contains("ON DUPLICATE KEY UPDATE item_id = item_id"),
+                "{mysql}"
+            );
+            assert!(!mysql.contains("INSERT IGNORE"), "{mysql}");
+            assert!(!mysql.contains('$'), "{mysql}");
+            assert!(pg.contains(conflict.as_str()), "{pg}");
+            assert!(pg.contains("$1"), "{pg}");
+            assert!(!pg.contains('?'), "{pg}");
+        }
+    }
 }

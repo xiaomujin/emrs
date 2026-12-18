@@ -226,8 +226,14 @@ impl Scanner {
         }
         // 制片公司 / 关键词（studio / tag 规范表 + 关联）
         if let Ok(d) = &detail {
-            self.link_studios(item_id, &d.production_companies).await;
-            self.link_tags(item_id, d.keywords.as_ref()).await;
+            if let Err(e) = self.link_studios(item_id, &d.production_companies).await {
+                tracing::warn!(item_id, error = %e, "TMDB 制片公司关联写入失败");
+                return ScrapeOutcome::Failed;
+            }
+            if let Err(e) = self.link_tags(item_id, d.keywords.as_ref()).await {
+                tracing::warn!(item_id, error = %e, "TMDB 关键词关联写入失败");
+                return ScrapeOutcome::Failed;
+            }
         }
 
         // 图片全集与租约边界由电影/剧集共用 helper 统一处理。
@@ -454,8 +460,14 @@ impl Scanner {
         }
         // 制片公司 / 关键词（studio / tag 规范表 + 关联）
         if let Ok(d) = &detail {
-            self.link_studios(item_id, &d.production_companies).await;
-            self.link_tags(item_id, d.keywords.as_ref()).await;
+            if let Err(e) = self.link_studios(item_id, &d.production_companies).await {
+                tracing::warn!(item_id, error = %e, "TMDB 制片公司关联写入失败");
+                return ScrapeOutcome::Failed;
+            }
+            if let Err(e) = self.link_tags(item_id, d.keywords.as_ref()).await {
+                tracing::warn!(item_id, error = %e, "TMDB 关键词关联写入失败");
+                return ScrapeOutcome::Failed;
+            }
         }
 
         // 同步季/集元数据（简介 / 日期）。仅当详情抓取成功且本地已有对应行时更新；
@@ -526,8 +538,11 @@ impl Scanner {
                 &emrs_core::emby::format_time_now(),
             )
             .await;
-            if gid > 0 {
-                item_store::link_genre(&self.db, item_id, gid).await;
+            if gid > 0
+                && let Err(e) = item_store::link_genre(&self.db, item_id, gid).await
+            {
+                tracing::warn!(item_id, genre_id = gid, error = %e, "TMDB 分类关联写入失败");
+                return Some(ScrapeOutcome::Failed);
             }
         }
         match self.link_credits(scraper, item_id, credits, lease).await {
@@ -848,7 +863,7 @@ impl Scanner {
                 c.character.as_deref(),
                 sort_order,
             )
-            .await;
+            .await?;
             sort_order += 1;
         }
         tracing::info!(
@@ -1062,7 +1077,15 @@ impl Scanner {
 
     /// 把 TMDB production_companies 写入 `studio` 规范表 + `item_studio` 关联
     /// （按 tmdb_id 幂等，重复关联跳过）。
-    async fn link_studios(&self, item_id: i64, companies: &[crate::tmdb::TmdbCompany]) {
+    ///
+    /// # Errors
+    ///
+    /// 制片公司关联写入失败时返回错误，由调用方记为落库失败。
+    async fn link_studios(
+        &self,
+        item_id: i64,
+        companies: &[crate::tmdb::TmdbCompany],
+    ) -> Result<()> {
         let now = emrs_core::emby::format_time_now();
         let mut sort_order: i64 = 0;
         for c in companies {
@@ -1072,16 +1095,25 @@ impl Scanner {
             if studio_id <= 0 {
                 continue;
             }
-            item_store::link_studio(&self.db, item_id, studio_id, sort_order).await;
+            item_store::link_studio(&self.db, item_id, studio_id, sort_order).await?;
             sort_order += 1;
         }
+        Ok(())
     }
 
     /// 把 TMDB keywords 写入 `tag` 规范表 + `item_tag` 关联
     /// （按 tmdb_id 幂等，重复关联跳过）。
-    async fn link_tags(&self, item_id: i64, keywords: Option<&crate::tmdb::KeywordResp>) {
+    ///
+    /// # Errors
+    ///
+    /// 关键词关联写入失败时返回错误，由调用方记为落库失败。
+    async fn link_tags(
+        &self,
+        item_id: i64,
+        keywords: Option<&crate::tmdb::KeywordResp>,
+    ) -> Result<()> {
         let Some(kr) = keywords else {
-            return;
+            return Ok(());
         };
         let now = emrs_core::emby::format_time_now();
         let mut sort_order: i64 = 0;
@@ -1092,9 +1124,10 @@ impl Scanner {
             if tag_id <= 0 {
                 continue;
             }
-            item_store::link_tag(&self.db, item_id, tag_id, sort_order).await;
+            item_store::link_tag(&self.db, item_id, tag_id, sort_order).await?;
             sort_order += 1;
         }
+        Ok(())
     }
 
     /// 把 TMDB credits（cast + crew）写入 people / item_people。
@@ -1148,7 +1181,7 @@ impl Scanner {
                 c.character.as_deref(),
                 sort_order,
             )
-            .await;
+            .await?;
             sort_order += 1;
         }
 
@@ -1180,7 +1213,7 @@ impl Scanner {
                 self.attach_image_for("people", person.id, "primary", &url)
                     .await;
             }
-            item_store::link_person(&self.db, item_id, person.id, &role, None, sort_order).await;
+            item_store::link_person(&self.db, item_id, person.id, &role, None, sort_order).await?;
             sort_order += 1;
         }
         Ok(true)
@@ -1227,10 +1260,11 @@ impl Scanner {
     /// 演员（含角色与头像）/ 海报 / 背景。标量字段（tagline/status/评分/分级）由
     /// `update_item_meta` 负责，本方法只处理需要建关联行的部分。
     ///
-    /// 全部幂等：genre/studio/tag 按 name upsert（NFO 无 tmdb_id），`item_*` 关联走
-    /// `INSERT OR IGNORE`；演员按 profile 解析出的 TMDB 人物 id upsert（与后续 TMDB
+    /// 全部幂等：genre/studio/tag 按 name upsert（NFO 无 tmdb_id），`item_*` 关联按
+    /// 方言显式忽略重复冲突；演员按 profile 解析出的 TMDB 人物 id upsert（与后续 TMDB
     /// 刮削命中同一行，天然去重），无 profile（无 tmdb_id）的演员跳过——people.tmdb_id
     /// NOT NULL UNIQUE 无法用姓名可靠落库。
+    /// 关联写入失败记录 warn 后继续其余关系（本方法由扫描导入直接调用，保持无返回值）。
     pub(super) async fn apply_nfo_relations(&self, item_id: i64, nfo: &Nfo) {
         let now = emrs_core::emby::format_time_now();
 
@@ -1239,8 +1273,10 @@ impl Scanner {
                 continue;
             }
             let gid = taxonomy_store::upsert_by_name(&self.db, "genre", g).await;
-            if gid > 0 {
-                item_store::link_genre(&self.db, item_id, gid).await;
+            if gid > 0
+                && let Err(e) = item_store::link_genre(&self.db, item_id, gid).await
+            {
+                tracing::warn!(item_id, genre_id = gid, error = %e, "NFO 分类关联写入失败");
             }
         }
 
@@ -1251,7 +1287,9 @@ impl Scanner {
             }
             let sid = taxonomy_store::upsert_by_name(&self.db, "studio", s).await;
             if sid > 0 {
-                item_store::link_studio(&self.db, item_id, sid, sort_order).await;
+                if let Err(e) = item_store::link_studio(&self.db, item_id, sid, sort_order).await {
+                    tracing::warn!(item_id, studio_id = sid, error = %e, "NFO 制片公司关联写入失败");
+                }
                 sort_order += 1;
             }
         }
@@ -1263,7 +1301,9 @@ impl Scanner {
             }
             let tid = taxonomy_store::upsert_by_name(&self.db, "tag", t).await;
             if tid > 0 {
-                item_store::link_tag(&self.db, item_id, tid, sort_order).await;
+                if let Err(e) = item_store::link_tag(&self.db, item_id, tid, sort_order).await {
+                    tracing::warn!(item_id, tag_id = tid, error = %e, "NFO 标签关联写入失败");
+                }
                 sort_order += 1;
             }
         }
@@ -1287,7 +1327,7 @@ impl Scanner {
                     continue;
                 }
             };
-            item_store::link_person(
+            if let Err(e) = item_store::link_person(
                 &self.db,
                 item_id,
                 person.id,
@@ -1295,7 +1335,10 @@ impl Scanner {
                 a.role.as_deref(),
                 sort_order,
             )
-            .await;
+            .await
+            {
+                tracing::warn!(item_id, people_id = person.id, error = %e, "NFO 演员关联写入失败");
+            }
             sort_order += 1;
             if let Some(thumb) = a.thumb.as_deref() {
                 self.attach_image_for("people", person.id, "primary", thumb)

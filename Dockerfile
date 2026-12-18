@@ -3,8 +3,10 @@
 # ---------- 构建阶段 ----------
 FROM rust:1.98-bookworm AS builder
 
-# edition 2024 需 Rust >= 1.85。SQLite 由 sqlx 内嵌编译（libsqlite3-sys/bundled），
-# TLS 走纯 Rust（ring），无需系统 libsqlite3；rust 官方镜像已自带 C 工具链。
+# 最低支持 Rust 1.88（Cargo.toml 的 rust-version；CI 以 1.88 检查全目标）。
+# 这里固定使用 1.98 作为发布镜像工具链，两者都满足锁定依赖要求。
+# SQLite 由 sqlx 内嵌编译（libsqlite3-sys/bundled），TLS 走纯 Rust（ring），
+# 无需系统 libsqlite3；rust 官方镜像已自带 C 工具链。
 
 WORKDIR /build
 COPY . .

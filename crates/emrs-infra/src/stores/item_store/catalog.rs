@@ -82,11 +82,11 @@ fn build_filter(query: &ItemQuery) -> (String, Vec<SqlParam>) {
         params.push(SqlParam::Int(library_id));
     }
     if query.is_favorite {
-        sql.push_str(" AND uid.is_favorite = 1");
+        sql.push_str(" AND uid.is_favorite = TRUE");
     }
     match query.is_played {
-        Some(true) => sql.push_str(" AND uid.played = 1"),
-        Some(false) => sql.push_str(" AND (uid.played IS NULL OR uid.played = 0)"),
+        Some(true) => sql.push_str(" AND uid.played = TRUE"),
+        Some(false) => sql.push_str(" AND (uid.played IS NULL OR uid.played = FALSE)"),
         None => {}
     }
     if let Some(term) = normalize_search_term(query.search_term.as_deref()) {

@@ -19,6 +19,11 @@ use tracing::info;
 
 use emrs_core::config::StorageConfig;
 
+/// 迁移 0001 的初始分区只覆盖到 2026-09。后续从该月起按月补齐到当前月及下一月，
+/// 既不会跳过中间月份，也让写入跨月数据不会落入没有分区的空档。
+const FIRST_ROLLING_PARTITION_YEAR: i32 = 2026;
+const FIRST_ROLLING_PARTITION_MONTH: u32 = 9;
+
 /// 三方言迁移在编译期内嵌进二进制（`sqlx::migrate!` 读取 `migrations/<dialect>/`），
 /// 运行时不再依赖源码目录，发布物（Docker / 独立二进制）自包含。
 /// 与旧 `Migrator::new(dir)` 读盘校验和算法一致，已应用迁移不会因换方式而失配。
@@ -66,10 +71,15 @@ impl Dialect {
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
             }
             Dialect::Mysql => {
-                "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'"
+                "SELECT COUNT(DISTINCT table_name) FROM information_schema.tables \
+                 WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'"
             }
             Dialect::Postgres => {
-                "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'"
+                "SELECT COUNT(*) FROM information_schema.tables t \
+                 JOIN pg_namespace n ON n.nspname = t.table_schema \
+                 JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = t.table_name \
+                 WHERE t.table_schema = 'public' AND t.table_type = 'BASE TABLE' \
+                   AND NOT c.relispartition"
             }
         }
     }
@@ -133,9 +143,15 @@ impl Db {
             .run(&self.pool)
             .await
             .context("执行迁移失败")?;
-        // PG/MySQL: 自动创建当月/下月分区
-        if self.dialect != Dialect::Sqlite {
-            self.ensure_partitions().await;
+        // PG/MySQL: 自动补齐滚动分区；失败必须留下明确日志，不能静默缺少月份。
+        if self.dialect != Dialect::Sqlite
+            && let Err(error) = self.ensure_partitions().await
+        {
+            tracing::warn!(
+                dialect = ?self.dialect,
+                error = %error,
+                "自动补齐时间分区失败，跨月写入可能因缺少分区而失败"
+            );
         }
         Ok(())
     }
@@ -149,8 +165,8 @@ impl Db {
         Ok(())
     }
 
-    /// 当前用户表数量（不含迁移元数据表，含则加 1——两版兼容这里返回原始计数）。
-    /// 注意：`_sqlx_migrations` 在 sqlite 被排除，mysql/pg 会计入，测试断言用 `>=`。
+    /// 当前普通表数量：SQLite 排除内部表但含 `_sqlx_migrations`；MySQL 对同名分区行
+    /// 去重；PostgreSQL 排除分区子表，便于三方言迁移冒烟使用同一断言。
     pub async fn tables_count(&self) -> Result<i64> {
         let (n,): (i64,) = sqlx::query_as(self.dialect.tables_count_sql())
             .fetch_one(&self.pool)
@@ -176,40 +192,106 @@ impl Db {
 const PARTITION_TABLES: &[&str] = &["auth_login_event"];
 
 impl Db {
-    /// 为 PG/MySQL 分区表创建当月和下月分区。
-    /// 失败不阻断迁移（降级：旧分区仍可用，下次启动补建）。
-    async fn ensure_partitions(&self) {
-        let now = chrono::Utc::now();
-        let months = [
-            now.format("%Y-%m").to_string(),
-            (now + chrono::Duration::days(31))
-                .format("%Y-%m")
-                .to_string(),
-        ];
+    /// 为 PG/MySQL 分区表从初始覆盖终点补齐到当月和下月，返回失败原因而不吞错。
+    ///
+    /// 以每月 1 日为边界顺序生成，不再使用「当前时刻 + 31 天」避免月末跨两月。
+    /// PostgreSQL 使用 `CREATE TABLE IF NOT EXISTS ... PARTITION OF` 幂等创建；
+    /// MySQL 先查 `information_schema.partitions` 跳过已有月份再追加（其
+    /// `ADD PARTITION` 不支持幂等开关）。调用方将错误记入警告后继续启动。
+    async fn ensure_partitions(&self) -> Result<()> {
+        let months = partition_month_starts(chrono::Utc::now().date_naive());
         for table in PARTITION_TABLES {
-            for m in &months {
-                let part_name = format!("{}_p_{}", table, m.replace('-', "_"));
-                let start = format!("{}-01", m);
-                let end = {
-                    let ym = chrono::NaiveDate::parse_from_str(&format!("{}-01", m), "%Y-%m-%d")
-                        .unwrap_or(now.date_naive());
-                    (ym + chrono::Months::new(1)).format("%Y-%m-%d").to_string()
-                };
+            let existing = if self.dialect == Dialect::Mysql {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT partition_name FROM information_schema.partitions \
+                     WHERE table_schema = DATABASE() AND table_name = ?",
+                )
+                .bind(table)
+                .fetch_all(&self.pool)
+                .await
+                .with_context(|| format!("查询 {table} 已有分区失败"))?
+                .into_iter()
+                .map(|name| name.to_ascii_lowercase())
+                .collect::<std::collections::HashSet<_>>()
+            } else {
+                std::collections::HashSet::new()
+            };
+            // 旧实现曾只按启动时刻创建单个月份分区（如 p_2026_12 实际覆盖到 2027-01-01）。
+            // MySQL 的 RANGE 分区边界必须递增，不能再往它前面插入更早的月份：已经有最大月份
+            // 分区时，它与其前面的 p_init 已覆盖中间全部日期，只追加其后的月份。
+            let latest_named_month = existing
+                .iter()
+                .filter_map(|name| {
+                    name.strip_prefix(&format!("{table}_p_"))
+                        .and_then(|suffix| {
+                            chrono::NaiveDate::parse_from_str(&format!("{suffix}-01"), "%Y_%m-%d")
+                                .ok()
+                        })
+                })
+                .max();
+            for start in &months {
+                let part_name = format!("{table}_p_{}", start.format("%Y_%m"));
+                if latest_named_month.is_some_and(|latest| *start <= latest)
+                    || existing.contains(&part_name.to_ascii_lowercase())
+                {
+                    continue;
+                }
+                let end = start
+                    .checked_add_months(chrono::Months::new(1))
+                    .context("计算下月分区边界溢出")?;
+                let start_text = start.format("%Y-%m-%d");
+                let end_text = end.format("%Y-%m-%d");
                 let sql = match self.dialect {
                     Dialect::Postgres => format!(
                         "CREATE TABLE IF NOT EXISTS {} PARTITION OF {} FOR VALUES FROM ('{}') TO ('{}')",
-                        part_name, table, start, end
+                        part_name, table, start_text, end_text
                     ),
                     Dialect::Mysql => format!(
-                        "ALTER TABLE {} ADD PARTITION IF NOT EXISTS (PARTITION {} VALUES LESS THAN (TO_DAYS('{}')))",
-                        table, part_name, end
+                        "ALTER TABLE {} ADD PARTITION (PARTITION {} VALUES LESS THAN (TO_DAYS('{}')))",
+                        table, part_name, end_text
                     ),
                     Dialect::Sqlite => unreachable!(),
                 };
-                let _ = sqlx::query(&sql).execute(&self.pool).await;
+                sqlx::query(&sql)
+                    .execute(&self.pool)
+                    .await
+                    .with_context(|| format!("创建分区 {part_name} 失败: {sql}"))?;
             }
         }
+        Ok(())
     }
+}
+
+/// 返回需要补齐的分区月份（每月 1 日）：从迁移初始边界到「当月和下月」。
+///
+/// 例：当前 2026-01-31 → 从 2026-09 起没有待补月份（初始分区已覆盖到 2026-09-01）；
+/// 当前 2026-12-31 → 返回 2026-09 至 2027-01（覆盖随后完整一个月）。
+/// 用法以月为步进，不会因 31 天落入再下一个月。
+fn partition_month_starts(now: chrono::NaiveDate) -> Vec<chrono::NaiveDate> {
+    use chrono::Datelike;
+
+    let Some(mut month) = chrono::NaiveDate::from_ymd_opt(
+        FIRST_ROLLING_PARTITION_YEAR,
+        FIRST_ROLLING_PARTITION_MONTH,
+        1,
+    ) else {
+        return Vec::new();
+    };
+    let Some(current) = chrono::NaiveDate::from_ymd_opt(now.year(), now.month(), 1) else {
+        return Vec::new();
+    };
+    let Some(last) = current.checked_add_months(chrono::Months::new(1)) else {
+        return Vec::new();
+    };
+    let mut months = Vec::new();
+    while month <= last {
+        months.push(month);
+        let Some(next) = month.checked_add_months(chrono::Months::new(1)) else {
+            break;
+        };
+        month = next;
+    }
+    months
 }
 
 /// sqlite 文件库自动建父目录；内存库跳过。
@@ -288,5 +370,51 @@ mod tests {
                 d
             );
         }
+    }
+
+    #[test]
+    fn rolling_partition_months_are_month_stepped_not_31_days() {
+        use chrono::NaiveDate;
+
+        let months = |y, m, d| {
+            partition_month_starts(NaiveDate::from_ymd_opt(y, m, d).unwrap())
+                .into_iter()
+                .map(|date| date.format("%Y-%m").to_string())
+                .collect::<Vec<_>>()
+        };
+        // 1 月 31 日 + 31 天会落到 3 月；按自然月步进必须包含 2 月。
+        assert_eq!(
+            months(2027, 1, 31),
+            vec![
+                "2026-09", "2026-10", "2026-11", "2026-12", "2027-01", "2027-02"
+            ]
+        );
+        // 12 月 31 日补齐初始空档至 2027-01，不落到 2027-02。
+        assert_eq!(
+            months(2026, 12, 31).last().map(String::as_str),
+            Some("2027-01")
+        );
+        assert_eq!(
+            months(2026, 12, 31),
+            vec!["2026-09", "2026-10", "2026-11", "2026-12", "2027-01"]
+        );
+        // 初始分区已覆盖到 2026-09-01 之前；此前无需补齐。
+        assert!(months(2026, 1, 31).is_empty());
+        assert_eq!(months(2026, 8, 31), vec!["2026-09"]);
+    }
+
+    #[test]
+    fn table_count_queries_exclude_partition_inflation() {
+        assert!(
+            Dialect::Mysql
+                .tables_count_sql()
+                .contains("DISTINCT table_name")
+        );
+        assert!(
+            Dialect::Postgres
+                .tables_count_sql()
+                .contains("NOT c.relispartition")
+        );
+        assert!(Dialect::Sqlite.tables_count_sql().contains("sqlite_master"));
     }
 }
