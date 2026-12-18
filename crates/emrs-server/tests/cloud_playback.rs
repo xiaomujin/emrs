@@ -5,7 +5,8 @@
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderMap, Method, Request, StatusCode};
+use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 use emrs_core::config::Config;
@@ -154,4 +155,188 @@ async fn http_direct_302_with_cache() {
     // 第二次播放：缓存命中仍 307
     let res = app.clone().oneshot(auth_get(&path, API_KEY)).await.unwrap();
     assert_eq!(res.status(), StatusCode::TEMPORARY_REDIRECT);
+}
+
+/// 创建本用例独占的临时根目录（进程内序号避免与同前缀用例复用同一目录）。
+fn fresh_root(tag: &str) -> std::path::PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let root = emrs_infra::test_support::temp_dir(&format!("cloud-{tag}-{n}"));
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}
+
+/// 向 `/Videos/{uuid}/stream.mp4` 发请求，返回状态码、响应头与完整响应体。
+async fn stream_request(
+    app: &axum::Router,
+    method: Method,
+    uuid: &str,
+    range: Option<&str>,
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(format!("/Videos/{uuid}/stream.mp4"))
+        .header("X-Emby-Token", API_KEY);
+    if let Some(range) = range {
+        builder = builder.header("range", range);
+    }
+    let res = app
+        .clone()
+        .oneshot(builder.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let body = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+    (status, headers, body)
+}
+
+/// 取响应头字符串（缺失时返回空串）。
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+}
+
+/// 对 10 字节真实文件复用同一组 Range 验收：整文件、指定区间、开放区间、后缀、
+/// 结束位置裁到 EOF、416 与 HEAD（含 HEAD + Range）。
+async fn assert_local_ranges(app: &axum::Router, uuid: &str) {
+    // 无 Range：整文件 200，长度 10，实际 10 字节。
+    let (status, headers, body) = stream_request(app, Method::GET, uuid, None).await;
+    assert_eq!(status, StatusCode::OK, "无 Range 应返回完整文件");
+    assert_eq!(header_str(&headers, "content-length"), "10");
+    assert_eq!(header_str(&headers, "accept-ranges"), "bytes");
+    assert_eq!(body, b"0123456789");
+
+    // bytes=2-4：206 + 精确 3 字节 234（只取请求区间，不能把后续字节一并流出）。
+    let (status, headers, body) = stream_request(app, Method::GET, uuid, Some("bytes=2-4")).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(header_str(&headers, "content-range"), "bytes 2-4/10");
+    assert_eq!(header_str(&headers, "content-length"), "3");
+    assert_eq!(body, b"234", "bytes=2-4 应只返回 234");
+
+    // 开放区间 bytes=7-：到 EOF。
+    let (status, headers, body) = stream_request(app, Method::GET, uuid, Some("bytes=7-")).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(header_str(&headers, "content-range"), "bytes 7-9/10");
+    assert_eq!(header_str(&headers, "content-length"), "3");
+    assert_eq!(body, b"789");
+
+    // 后缀区间 bytes=-3：最后 3 字节。
+    let (status, headers, body) = stream_request(app, Method::GET, uuid, Some("bytes=-3")).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(header_str(&headers, "content-range"), "bytes 7-9/10");
+    assert_eq!(header_str(&headers, "content-length"), "3");
+    assert_eq!(body, b"789");
+
+    // 结束位置超过 EOF：裁到最后一个字节（9）。
+    let (status, headers, body) = stream_request(app, Method::GET, uuid, Some("bytes=8-99")).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(header_str(&headers, "content-range"), "bytes 8-9/10");
+    assert_eq!(header_str(&headers, "content-length"), "2");
+    assert_eq!(body, b"89");
+
+    // 不可满足区间：416 + Content-Range: bytes */10，空响应体。
+    for range in ["bytes=10-12", "bytes=99-", "bytes=5-3"] {
+        let (status, headers, body) = stream_request(app, Method::GET, uuid, Some(range)).await;
+        assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE, "{range} 应 416");
+        assert_eq!(header_str(&headers, "content-range"), "bytes */10");
+        assert!(body.is_empty(), "{range} 的 416 不应带响应体");
+    }
+
+    // HEAD 无 Range：与 GET 相同的状态/长度头，但无响应体。
+    let (status, headers, body) = stream_request(app, Method::HEAD, uuid, None).await;
+    assert_eq!(status, StatusCode::OK, "HEAD 整文件应 200");
+    assert_eq!(header_str(&headers, "content-length"), "10");
+    assert_eq!(header_str(&headers, "accept-ranges"), "bytes");
+    assert!(body.is_empty(), "HEAD 不应返回响应体");
+
+    // HEAD + Range：206 与区间头一致，响应体为空。
+    let (status, headers, body) = stream_request(app, Method::HEAD, uuid, Some("bytes=2-4")).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT, "HEAD Range 应 206");
+    assert_eq!(header_str(&headers, "content-range"), "bytes 2-4/10");
+    assert_eq!(header_str(&headers, "content-length"), "3");
+    assert!(body.is_empty(), "HEAD Range 不应返回响应体");
+}
+
+/// 本地 10 字节文件经 `/Videos/{uuid}/stream.mp4` 的 Range/HEAD 验收；
+/// 同一组断言复用给本地相对路径 STRM（含 `..` 与 Windows verbatim `file://` 身份）。
+#[tokio::test]
+async fn local_range_and_relative_strm() {
+    // 1) 直扫本地 10 字节 mp4：库内普通绝对路径（不依赖 file:// 解释）。
+    let state = test_state().await;
+    let root = fresh_root("local-range");
+    let lib = root.join("LibLocal");
+    let movies = lib.join("Movies");
+    std::fs::create_dir_all(&movies).unwrap();
+    std::fs::write(movies.join("Range Sample (2026).mp4"), b"0123456789").unwrap();
+    let stats = Importer::new(state.db.clone()).scan(&lib).await.unwrap();
+    assert_eq!(stats.errors, 0, "本地 mp4 导入不应有错误");
+    assert_eq!(stats.movies, 1, "应导入 1 部本地电影");
+    let uuid = movie_uuid(&state).await;
+    let app = router(state.clone());
+    assert_local_ranges(&app, &uuid).await;
+
+    // 2) 同一组断言经本地相对路径 STRM 读同样的 10 字节真实数据。
+    //    payload 在库根；strm 在 Movies 子目录用 `../payload.bin` 引用。
+    let state = test_state().await;
+    let root = fresh_root("relative-strm");
+    let lib = root.join("LibStrm");
+    let movies = lib.join("Movies");
+    std::fs::create_dir_all(&movies).unwrap();
+    std::fs::write(lib.join("payload.bin"), b"0123456789").unwrap();
+    std::fs::write(
+        movies.join("Relative Sample (2026).strm"),
+        "../payload.bin\n",
+    )
+    .unwrap();
+    let stats = Importer::new(state.db.clone()).scan(&lib).await.unwrap();
+    assert_eq!(stats.errors, 0, "本地相对 STRM 应导入成功");
+    assert_eq!(
+        stats.movies, 1,
+        "应只导入 1 部 STRM 电影（payload.bin 非视频扩展名被忽略）"
+    );
+    let stored_path: String =
+        sqlx::query_scalar("SELECT COALESCE(path, remote_path) FROM media_source LIMIT 1")
+            .fetch_one(state.db.pool())
+            .await
+            .unwrap();
+    assert!(
+        stored_path.starts_with("file://"),
+        "数据库应保留旧 file:// 身份: {stored_path}"
+    );
+    let uuid = movie_uuid(&state).await;
+    let app = router(state.clone());
+    // 先用扫描器产生的真实 uuid 与原始数据库记录验证。
+    assert_local_ranges(&app, &uuid).await;
+
+    // 再验证旧库里的标准 Windows file URL + 相对 `..` 兼容性：
+    // Windows 为 `file:///D:/.../LibStrm/Movies/../payload.bin`，Unix 为 `file:///.../Movies/../payload.bin`。
+    // 真实文件位于 LibStrm/payload.bin，数据库仍保留这种旧 file:// 字符串而不改写为普通路径。
+    let canonical_raw = std::fs::canonicalize(&lib).unwrap();
+    let canonical = canonical_raw.to_string_lossy().replace('\\', "/");
+    let base = canonical.strip_prefix("//?/").unwrap_or(&canonical);
+    let standard_uri = if base.starts_with('/') {
+        format!("file://{base}/Movies/../payload.bin")
+    } else {
+        format!("file:///{base}/Movies/../payload.bin")
+    };
+    sqlx::query("UPDATE media_source SET path = ? WHERE uuid = ?")
+        .bind(&standard_uri)
+        .bind(&uuid)
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+    assert_local_ranges(&app, &uuid).await;
+
+    // 扫描器从 verbatim 根生成的旧形式（含 `..`）同样必须可播。
+    let verbatim_uri = format!("file://{canonical}/Movies/../payload.bin");
+    sqlx::query("UPDATE media_source SET path = ? WHERE uuid = ?")
+        .bind(&verbatim_uri)
+        .bind(&uuid)
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+    assert_local_ranges(&app, &uuid).await;
 }

@@ -12,6 +12,7 @@
 //! 图片不落盘：DB 只存上游 URL，`/Items/{id}/Images/*` 路由按 `?tag=img-{行 id}`
 //! 查回该 URL，再重定向（默认）或经 HttpClient 代理返回。
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,8 +25,9 @@ use emrs_core::config::PipelineConfig;
 use emrs_core::scan::ScanWaker;
 use emrs_infra::db::Db;
 use emrs_infra::http_client::Outbound;
-use emrs_infra::stores::{item_store, library_store, media_store};
+use emrs_infra::stores::{item_store, library_store};
 
+use super::cleanup::{self, CleanupTracker};
 use super::stages::{ProbeStage, ScanStage, ScrapeStage};
 
 /// 流水线协调器。
@@ -43,6 +45,8 @@ pub struct Pipeline {
     probe_notify: Arc<Notify>,
     /// scrape 阶段唤醒信号
     scrape_notify: Arc<Notify>,
+    /// 本地媒体源缺失的仅内存跟踪（进程重启重新计时）。
+    cleanup: CleanupTracker,
 }
 
 impl Pipeline {
@@ -60,6 +64,7 @@ impl Pipeline {
             scan_notify: Arc::new(Notify::new()),
             probe_notify: Arc::new(Notify::new()),
             scrape_notify: Arc::new(Notify::new()),
+            cleanup: CleanupTracker::default(),
         }
     }
 
@@ -103,6 +108,7 @@ impl Pipeline {
             scrape_rate_per_sec = self.config.scrape_rate_limit_per_sec,
             retry_max = self.config.scrape_retry_max_attempts,
             delete_check_secs = self.config.delete_check_interval_secs,
+            delete_grace_secs = self.config.delete_grace_secs,
             "三阶段流水线已启动（Scan / Probe / Scrape）"
         );
     }
@@ -122,12 +128,15 @@ impl Pipeline {
         self.scrape_notify.notify_one();
     }
 
-    /// Scan 阶段：处理 pending scan_job，逐个执行目录扫描；
-    /// 扫描完成后触发一次删除检测（空闲期按低频兜底间隔再跑）。
+    /// Scan 阶段：处理 pending scan_job，逐个执行目录扫描。
+    ///
+    /// 定时兜底从本循环启动时刻独立起算，只在到期时推进，不因成功扫描重置。
+    /// 每轮收集成功库与失败库（路径异常、空路径、`stats.errors > 0`）：失败库本轮
+    /// 不清理并清除缺失记录；到期时把全部库合并进成功库（排除失败库），每库最多检查一次。
     async fn run_scan_loop(&self) {
         let interval = Duration::from_secs(self.config.poll_interval_secs.max(5));
         let delete_interval = Duration::from_secs(self.config.delete_check_interval_secs.max(60));
-        let mut last_delete_check: Option<Instant> = None;
+        let mut next_delete_check = Instant::now() + delete_interval;
 
         loop {
             tokio::select! {
@@ -144,49 +153,93 @@ impl Pipeline {
             );
 
             let pending = stage.pending_scan_jobs().await;
-            let mut scanned_any = false;
+            let mut clean_libraries = HashSet::new();
+            let mut failed_libraries = HashSet::new();
             for job in pending {
                 stage.update_scan_job_status(job.id, "running", None).await;
-                // 获取 library_path
-                let paths = library_store::paths_of_library(&self.db, job.library_id)
-                    .await
-                    .unwrap_or_default();
+                let paths = match library_store::paths_of_library(&self.db, job.library_id).await {
+                    Ok(paths) => paths,
+                    Err(e) => {
+                        warn!(
+                            job_id = job.id,
+                            library_id = job.library_id,
+                            error = %e,
+                            "读取媒体库路径失败"
+                        );
+                        failed_libraries.insert(job.library_id);
+                        stage.update_scan_job_status(job.id, "failed", None).await;
+                        continue;
+                    }
+                };
+                if paths.is_empty() {
+                    warn!(
+                        job_id = job.id,
+                        library_id = job.library_id,
+                        "媒体库没有可用扫描路径"
+                    );
+                    failed_libraries.insert(job.library_id);
+                    stage.update_scan_job_status(job.id, "failed", None).await;
+                    continue;
+                }
 
                 let mut had_error = false;
+                let mut clean = true;
                 for path in &paths {
                     match stage.scan_path(&PathBuf::from(&path)).await {
                         Ok(stats) => {
                             stage
                                 .update_scan_job_status(job.id, "done", Some(&stats))
                                 .await;
-                            scanned_any = true;
+                            if stats.errors > 0 {
+                                clean = false;
+                                failed_libraries.insert(job.library_id);
+                            }
                         }
                         Err(e) => {
                             warn!(job_id = job.id, path, error = %e, "scan 失败");
                             had_error = true;
+                            clean = false;
+                            failed_libraries.insert(job.library_id);
                         }
                     }
                 }
                 if had_error {
                     stage.update_scan_job_status(job.id, "failed", None).await;
                 }
+                if clean {
+                    clean_libraries.insert(job.library_id);
+                }
+            }
+            // 同轮只要有任务失败，该库就不能被其它同库任务或定时兜底清理，并重新计时。
+            for library_id in &failed_libraries {
+                clean_libraries.remove(library_id);
+                self.cleanup.forget_library(*library_id);
             }
 
-            // 删除检测触发条件：本轮有扫描完成，或距上次兜底超 delete_check_interval_secs。
-            // 避免空闲期对全表 media_source 做逐行 fs stat 的周期性风暴。
-            let due_fallback = last_delete_check
-                .map(|t| t.elapsed() >= delete_interval)
-                .unwrap_or(false);
-            if scanned_any || due_fallback {
-                match self.detect_deletions().await {
-                    Ok(count) => {
-                        if count > 0 || scanned_any {
-                            info!(count, triggered_by_scan = scanned_any, "删除检测完成");
+            let now = Instant::now();
+            if now >= next_delete_check {
+                // 只在到期时推进时钟；合并全部库（排除本轮失败库），成功库已去重。
+                next_delete_check = now + delete_interval;
+                match library_store::list_libraries(&self.db).await {
+                    Ok(libraries) => {
+                        for library in libraries {
+                            if !failed_libraries.contains(&library.id) {
+                                clean_libraries.insert(library.id);
+                            }
                         }
                     }
-                    Err(e) => warn!(error = %e, "删除检测失败"),
+                    Err(e) => warn!(error = %e, "兜底删除检测读取媒体库失败"),
                 }
-                last_delete_check = Some(Instant::now());
+            }
+
+            for library_id in clean_libraries {
+                match self.detect_deletions_for_library(library_id).await {
+                    Ok(count) if count > 0 => {
+                        info!(library_id, count, "删除检测清理完成");
+                    }
+                    Ok(_) => {}
+                    Err(e) => warn!(library_id, error = %e, "删除检测失败"),
+                }
             }
         }
     }
@@ -252,71 +305,50 @@ impl Pipeline {
         }
     }
 
-    /// 删除检测：遍历全部本地 media_source，检查文件存在性；不存在的物理删除，
-    /// 并级联删除其 external_subtitle；无剩余源的非虚拟 item 一并物理删除。
-    /// http/strm 不做本地文件检查。
+    /// 删除检测：显式检查全部媒体库的本地媒体源，返回实际删除的源数量。
+    ///
+    /// 每库按 [`Self::detect_deletions_for_library`] 的规则独立判断；清扫任一步
+    /// 数据库出错都会向上返回。扫描完成后的自动检查只对成功且无错误的库单独调用。
     pub async fn detect_deletions(&self) -> Result<usize> {
-        // 覆盖 pending/ok/failed 全部在册状态——否则扫描刚入库（pending）或
-        // 探测失败（failed）的行永远逃过存在性检查
-        let sources = media_store::list_all_source_paths(&self.db).await?;
-
-        let mut count = 0;
-        for row in sources {
-            let id = row.id;
-            let file_path = row.path.or(row.remote_path);
-            let Some(p) = file_path else { continue };
-
-            if p.starts_with("http://") || p.starts_with("https://") {
-                continue; // strm/cloud 不做本地文件存在性检查
-            }
-
-            let exists = tokio::fs::metadata(&p).await.is_ok();
-            if !exists {
-                // 先捕获 item_id（删行后无法再回查）
-                let item_id = media_store::item_id_of_source(&self.db, id).await?;
-
-                // 物理删除外部字幕
-                media_store::delete_subtitles_of_source(&self.db, id).await?;
-
-                // 物理删除 media_source
-                media_store::delete_source(&self.db, id).await?;
-
-                // 检查该 item 是否还有其他 media_source
-                let remaining = match item_id {
-                    Some(item_id) => media_store::count_other_sources(&self.db, item_id, id).await,
-                    None => 0,
-                };
-
-                // 如果 item 没有其他 media_source，物理删除 item（虚拟条目不受影响）
-                if remaining == 0
-                    && let Some(item_id) = item_id
-                {
-                    self.delete_item(item_id).await;
-                }
-
-                count += 1;
-                info!(media_source_id = id, path = %p, "检测到文件删除，已物理删除");
-            }
+        let libraries = library_store::list_libraries(&self.db).await?;
+        let mut removed = 0;
+        for library in libraries {
+            removed += self.sweep_library(library.id).await?;
         }
-
-        // 删除检测逐行 autocommit DELETE，收尾主动 checkpoint 把 WAL 刷回主库并截断。
-        if count > 0 {
+        if removed > 0 {
             let _ = self.db.checkpoint_truncate().await;
         }
-
-        Ok(count)
+        Ok(removed)
     }
 
-    /// 物理删除 item 及其全部关联数据（关联表 / 图片 / 用户进度 / 子项）。
-    /// 调用方保证该 item 无剩余 media_source（虚拟条目单独处理）。
-    /// 用显式栈替代递归（async fn 递归需 Box::pin，堆栈更直接）。
-    async fn delete_item(&self, item_id: i64) {
-        let mut stack = vec![item_id];
-        while let Some(id) = stack.pop() {
-            // 子项（season/episode）及其关联数据一并清理
-            stack.extend(item_store::child_ids(&self.db, id).await);
-            item_store::delete_item_cascade(&self.db, id).await;
+    /// 只检查并清理指定媒体库的本地媒体源，返回实际删除的源数量。
+    ///
+    /// 按库分页读取源，按路径组件匹配最长的注册挂载根；只把 `NotFound` 纳入候选，
+    /// 同一源至少两次独立检查确认缺失且超过 `delete_grace_secs` 宽限期后，才在删除前
+    /// 再次核实并调用事务条件删除。根不可读、挂载点全量消失、库外/含 `..`/无来源
+    /// 位置的旧 `.strm` 等一律保留。调用方须在库扫描成功且 `stats.errors == 0` 后调用。
+    pub async fn detect_deletions_for_library(&self, library_id: i64) -> Result<usize> {
+        let removed = self.sweep_library(library_id).await?;
+        if removed > 0 {
+            let _ = self.db.checkpoint_truncate().await;
         }
+        Ok(removed)
+    }
+
+    /// 单库清理入口（不做 WAL checkpoint，由公开入口汇总后统一刷盘）。
+    async fn sweep_library(&self, library_id: i64) -> Result<usize> {
+        let result = cleanup::sweep_library(
+            &self.db,
+            library_id,
+            Duration::from_secs(self.config.delete_grace_secs),
+            &self.cleanup,
+        )
+        .await;
+        if result.is_err() {
+            // 清理检查未能完整完成：不能沿用这之前的缺失计时。
+            self.cleanup.forget_library(library_id);
+        }
+        result
     }
 }
 

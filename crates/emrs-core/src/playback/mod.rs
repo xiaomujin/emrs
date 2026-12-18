@@ -6,8 +6,11 @@
 //! `PlaybackRouter`（直链解析 + 缓存）在 core（仅依赖 Cache/Driver trait）；
 //! 磁盘块缓存 [`block_cache`](emrs_infra::block_cache) 是文件 IO，属 emrs-infra。
 
+mod local;
 pub mod redirect;
 pub mod ticket;
+
+pub use local::local_file_path;
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -15,6 +15,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
 
+use emrs_core::playback::local_file_path;
 use emrs_infra::db::Db;
 use emrs_infra::stores::scan_job_store;
 use emrs_service::importer::stages::ScanStage;
@@ -439,8 +440,9 @@ pub(super) async fn start_probe(
 
             let local = path_url
                 .as_deref()
-                .map(|s| s.strip_prefix("file://").unwrap_or(s))
-                .unwrap_or("");
+                .map(local_file_path)
+                .unwrap_or(std::borrow::Cow::Borrowed(""));
+            let local: &str = local.as_ref();
             let p = std::path::Path::new(local);
             if !p.exists() {
                 missing += 1;

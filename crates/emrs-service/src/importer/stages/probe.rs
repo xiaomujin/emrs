@@ -9,6 +9,7 @@ use std::sync::Arc;
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
+use emrs_core::playback::local_file_path;
 use emrs_infra::db::Db;
 use emrs_infra::scanner::Scanner;
 use emrs_infra::stores::media_store;
@@ -71,15 +72,17 @@ impl ProbeStage {
                 let remote_path = row.remote_path.clone();
                 let db = self.db.clone();
                 set.spawn(async move {
-                    let Some(p) = path.or(remote_path) else {
+                    let Some(raw_path) = path.or(remote_path) else {
                         // 无本地路径的 file 源属于脏数据：直接判失败，避免滞留 pending
                         warn!(media_source_id = ms_id, "file 协议源缺少 path，标记 failed");
                         media_store::mark_source_failed(&db, ms_id).await;
                         return (ms_id, false);
                     };
+                    // 旧库的本地 path 可能带 file:// / Windows verbatim 前缀，先统一解释。
+                    let p = local_file_path(&raw_path);
                     // probe 不触 TMDB，Scanner key 恒空
                     let scanner = Scanner::new(db, String::new());
-                    let ok = scanner.probe_media_source(ms_id, &p).await;
+                    let ok = scanner.probe_media_source(ms_id, p.as_ref()).await;
                     (ms_id, ok)
                 });
             }

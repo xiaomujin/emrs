@@ -162,26 +162,16 @@ pub async fn list_media_sources(db: &Db, item_id: i64) -> Result<Vec<MediaSource
 }
 
 // ---------------------------------------------------------------------------
-// 导入流水线（删除检测 / Probe 队列）消费的 media_source 读写。
+// 导入流水线 Probe 队列消费的 media_source 读写。
 // SQL 自 pipeline.rs / stages/probe.rs 内联语句原样收归（service 不直写 SQL）。
 // ---------------------------------------------------------------------------
 
-/// media_source 路径行：删除检测与待探测队列共用（id + 本地/远端路径）。
+/// 待探测本地源的路径行（id + 本地/远端路径）。
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct SourcePathRow {
     pub id: i64,
     pub path: Option<String>,
     pub remote_path: Option<String>,
-}
-
-/// 全量在册源路径（覆盖 pending/ok/failed——否则扫描刚入库或探测失败的行
-/// 永远逃过存在性检查）。删除检测数据源。
-pub async fn list_all_source_paths(db: &Db) -> Result<Vec<SourcePathRow>> {
-    let rows = sqlx::query_as::<_, SourcePathRow>("SELECT id, path, remote_path FROM media_source")
-        .fetch_all(db.pool())
-        .await
-        .context("list_all_source_paths")?;
-    Ok(rows)
 }
 
 /// 待探测的本地源队列（`status='pending' AND protocol='file'`，最多 `batch` 条）。
@@ -195,45 +185,6 @@ pub async fn list_pending_file_sources(db: &Db, batch: i64) -> Vec<SourcePathRow
     .fetch_all(db.pool())
     .await
     .unwrap_or_default()
-}
-
-/// 按 id 查源所属 item（删除检测：删行后无法再回查，调用方先取）。
-pub async fn item_id_of_source(db: &Db, source_id: i64) -> Result<Option<i64>> {
-    let item_id: Option<i64> = sqlx::query_scalar("SELECT item_id FROM media_source WHERE id = ?")
-        .bind(source_id)
-        .fetch_optional(db.pool())
-        .await
-        .context("item_id_of_source")?;
-    Ok(item_id)
-}
-
-/// 物理删除某源的 external_subtitle 行（删除检测级联）。
-pub async fn delete_subtitles_of_source(db: &Db, source_id: i64) -> Result<()> {
-    sqlx::query("DELETE FROM external_subtitle WHERE media_source_id = ?")
-        .bind(source_id)
-        .execute(db.pool())
-        .await?;
-    Ok(())
-}
-
-/// 物理删除单个 media_source 行（删除检测）。
-pub async fn delete_source(db: &Db, source_id: i64) -> Result<()> {
-    sqlx::query("DELETE FROM media_source WHERE id = ?")
-        .bind(source_id)
-        .execute(db.pool())
-        .await?;
-    Ok(())
-}
-
-/// 同 item 下其他源的数量（删除检测：0 → item 一并删除）。
-/// 查询失败按 0 处理（与迁移前 `unwrap_or(0)` 一致；0 保守跳过 item 删除）。
-pub async fn count_other_sources(db: &Db, item_id: i64, except_source_id: i64) -> i64 {
-    sqlx::query_scalar("SELECT COUNT(*) FROM media_source WHERE item_id = ? AND id != ?")
-        .bind(item_id)
-        .bind(except_source_id)
-        .fetch_one(db.pool())
-        .await
-        .unwrap_or(0)
 }
 
 /// file 协议源缺 path 的脏数据：直接置 `failed`（避免滞留 pending）。

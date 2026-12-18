@@ -20,7 +20,8 @@ const SCHEME_WHITELIST: &[&str] = &["file", "http", "https"];
 pub struct StrmPath {
     /// 路径类型（即 scheme，如 `url` / `webdav` / `115` 等）。
     pub path_type: String,
-    /// 完整 URL 或路径。
+    /// 完整 URL 或路径（本地相对路径保持旧 `file://...` 身份，不改写成普通路径；
+    /// 消费方用 `emrs_core::playback::local_file_path` 解释）。
     pub path_url: String,
 }
 
@@ -48,6 +49,7 @@ pub fn parse_strm(content: &[u8], strm_dir: &Path) -> Result<StrmPath> {
         // 无 scheme：视为相对路径，相对于 strm 文件所在目录
         let abs = strm_dir.join(&line);
         let abs_str = abs.to_string_lossy().replace('\\', "/");
+        // 保留数据库 path_url 的旧 file:// 身份；verbatim / `..` 由 local_file_path 统一解释。
         ("file".to_string(), format!("file://{abs_str}"))
     };
 

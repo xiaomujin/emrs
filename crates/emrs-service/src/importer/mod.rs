@@ -9,6 +9,7 @@
 //! 扫描器（[`emrs_infra::scanner`]）与 TMDB 刮削器（[`emrs_infra::tmdb`]）
 //! 的实现在 emrs-infra，本模块只做编排。
 
+pub(crate) mod cleanup;
 pub mod pipeline;
 pub mod stages;
 

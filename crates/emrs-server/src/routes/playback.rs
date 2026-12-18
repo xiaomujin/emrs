@@ -11,11 +11,11 @@ use axum::extract::{Path, Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use tokio::io::AsyncSeekExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use emrs_core::auth::AuthContext;
 use emrs_core::cloud::CloudRef;
-use emrs_core::playback::{PlayRequest, PlaybackRouter, ticket};
+use emrs_core::playback::{PlayRequest, PlaybackRouter, local_file_path, ticket};
 
 use crate::state::AppState;
 
@@ -195,9 +195,11 @@ async fn play_video(
 
 /// 本地文件流式服务（`path_type='local'`）：Range 206/200，支持拖动进度。
 ///
-/// `path_url` 可能带 `file://` 前缀（STRM 相对路径转换而来），此处剥离后按绝对路径打开。
+/// `path` 可能是旧 `file://` URI、Windows 盘符/UNC/verbatim 或普通路径，
+/// 统一经 [`local_file_path`] 解释后再打开（不修改数据库里保存的旧身份）。
 pub(crate) async fn serve_local_file(path: &str, range: Option<&str>) -> Response {
-    let local = path.strip_prefix("file://").unwrap_or(path);
+    let local = local_file_path(path);
+    let local: &str = local.as_ref();
     let mut file = match tokio::fs::File::open(local).await {
         Ok(f) => f,
         Err(e) => {
@@ -236,7 +238,7 @@ pub(crate) async fn serve_local_file(path: &str, range: Option<&str>) -> Respons
                 )
                 .header(header::ACCEPT_RANGES, "bytes")
                 .body(axum::body::Body::from_stream(
-                    tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024),
+                    tokio_util::io::ReaderStream::with_capacity(file.take(length), 64 * 1024),
                 ))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }

@@ -13,6 +13,7 @@
 //! - [`taxonomy_store`]：genre / people + item_genre / item_people（分类/规范数据）
 //! - [`user_data_store`]：user_item_data UPSERT、收藏 / 已看 / 进度
 
+pub mod cleanup_store;
 pub mod image_store;
 pub mod item_store;
 pub mod library_store;

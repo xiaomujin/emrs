@@ -101,54 +101,6 @@ pub async fn reset_stale_scraping(db: &Db) -> Result<u64> {
 }
 
 // ---------------------------------------------------------------------------
-// 删除检测的级联清理（SQL 自 pipeline.rs::delete_item 内联语句原样收归）。
-// ---------------------------------------------------------------------------
-
-/// 查询直属子项 id（删除检测：父删则子项逐层清理；失败按空处理，与迁移前
-/// `unwrap_or_default()` 一致）。
-pub async fn child_ids(db: &Db, item_id: i64) -> Vec<i64> {
-    sqlx::query_scalar("SELECT id FROM item WHERE parent_id = ?")
-        .bind(item_id)
-        .fetch_all(db.pool())
-        .await
-        .unwrap_or_default()
-}
-
-/// 物理删除 item 及其关联行（分类/人员/制片/标签关联、图片、用户进度）。
-/// 虚拟条目不动（`is_virtual = 0` 条件）。调用方保证该 item 已无剩余
-/// media_source；子项清理由调用方逐层调 [`child_ids`] + 本函数。
-pub async fn delete_item_cascade(db: &Db, item_id: i64) {
-    let _ = sqlx::query("DELETE FROM item_genre WHERE item_id = ?")
-        .bind(item_id)
-        .execute(db.pool())
-        .await;
-    let _ = sqlx::query("DELETE FROM item_people WHERE item_id = ?")
-        .bind(item_id)
-        .execute(db.pool())
-        .await;
-    let _ = sqlx::query("DELETE FROM item_studio WHERE item_id = ?")
-        .bind(item_id)
-        .execute(db.pool())
-        .await;
-    let _ = sqlx::query("DELETE FROM item_tag WHERE item_id = ?")
-        .bind(item_id)
-        .execute(db.pool())
-        .await;
-    let _ = sqlx::query("DELETE FROM item_image WHERE parent_type = 'item' AND parent_id = ?")
-        .bind(item_id)
-        .execute(db.pool())
-        .await;
-    let _ = sqlx::query("DELETE FROM user_item_data WHERE item_id = ?")
-        .bind(item_id)
-        .execute(db.pool())
-        .await;
-    let _ = sqlx::query("DELETE FROM item WHERE id = ? AND is_virtual = 0")
-        .bind(item_id)
-        .execute(db.pool())
-        .await;
-}
-
-// ---------------------------------------------------------------------------
 // item 链接表写路径（item_genre / item_people / item_studio / item_tag）。
 // 均 `INSERT OR IGNORE`（重复关联跳过），失败静默忽略（语义与迁移前逐字一致）。
 // ---------------------------------------------------------------------------

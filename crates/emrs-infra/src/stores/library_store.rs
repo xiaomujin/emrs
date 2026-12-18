@@ -102,15 +102,14 @@ pub async fn get_or_create_by_path(db: &Db, name: &str, path: &str) -> Result<i6
 
 /// 查询指定库的全部扫描路径（`library_path.path`）。
 ///
-/// 查询失败按空列表处理（调用方本轮跳过，与迁移前 pipeline 内联 SQL 的
-/// `unwrap_or_default()` 语义逐字一致）。
+/// 数据库查询失败时返回错误，由调用方决定跳过本轮或向上上报。
 pub async fn paths_of_library(db: &Db, library_id: i64) -> Result<Vec<String>> {
     let rows =
         sqlx::query_scalar::<_, String>("SELECT path FROM library_path WHERE library_id = ?")
             .bind(library_id)
             .fetch_all(db.pool())
             .await
-            .unwrap_or_default();
+            .context("查询媒体库路径失败")?;
     Ok(rows)
 }
 

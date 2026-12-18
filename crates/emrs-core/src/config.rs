@@ -162,8 +162,11 @@ pub struct PipelineConfig {
     /// TMDB 全局限速（次/秒，默认 3；进程级共享，覆盖 season/person/images 等附属请求）。
     /// 0 表示不限速。传给 TmdbConfig.requests_per_second。
     pub scrape_rate_limit_per_sec: u32,
-    /// 删除检测兜底间隔（秒，默认 3600）；扫描完成后必触发一次。
+    /// 删除检测兜底间隔（秒，默认 3600）；到期后逐库独立执行低频检查。
     pub delete_check_interval_secs: u64,
+    /// 删除宽限期（秒，默认 86400）：同一本地源至少两次独立检查确认缺失，且距首次
+    /// 发现缺失满此时长才会清理；0 仍需两次独立确认。
+    pub delete_grace_secs: u64,
     /// 扫描写库节流：每处理 N 个媒体文件让出一次写锁（默认 200，0 关闭）。
     /// 大库首扫时避免扫描任务长时间独占 sqlite 写锁，饿死 HTTP 认证/读。
     pub scan_yield_every_files: usize,
@@ -183,6 +186,7 @@ impl Default for PipelineConfig {
             scrape_retry_max_attempts: 5,
             scrape_rate_limit_per_sec: 20,
             delete_check_interval_secs: 3600,
+            delete_grace_secs: 86400,
             scan_yield_every_files: 200,
             scan_yield_ms: 50,
             probe_yield_ms: 20,
