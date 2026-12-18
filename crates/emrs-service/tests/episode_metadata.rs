@@ -8,11 +8,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use emrs_core::config::StorageConfig;
+use emrs_core::query::{ItemQuery, ItemType};
 use emrs_infra::db::Db;
 use emrs_infra::http_client::Outbound;
 use emrs_infra::scanner::Scanner;
+use emrs_infra::stores::metadata_store;
 use emrs_infra::stores::scrape_store::{self, MovieScrapeUpdate, TmdbIdKind};
-use emrs_infra::stores::{ItemRow, ItemsStore};
+use emrs_infra::stores::taxonomy_store;
+use emrs_infra::stores::{ItemRow, item_store, media_store};
 use emrs_service::importer::stages::ScrapeStage;
 
 const USER: i64 = 1;
@@ -55,10 +58,20 @@ async fn scan(db: &Arc<Db>, lib: &Path) {
 
 /// 通过公开 Store 取得唯一的剧集、唯一季。
 async fn tree(db: &Db) -> (ItemRow, ItemRow) {
-    let series = ItemsStore::list_series(db, USER, 50, 0).await.unwrap();
+    let series = item_store::query_items(
+        db,
+        &ItemQuery {
+            user_id: USER,
+            item_types: vec![ItemType::Series],
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(series.items.len(), 1, "应只有一个剧集");
     let series = series.items.into_iter().next().unwrap();
-    let seasons = ItemsStore::list_seasons(db, series.id).await.unwrap();
+    let seasons = item_store::list_seasons(db, series.id).await.unwrap();
     assert_eq!(seasons.len(), 1, "应只有一个季");
     (series, seasons.into_iter().next().unwrap())
 }
@@ -66,7 +79,7 @@ async fn tree(db: &Db) -> (ItemRow, ItemRow) {
 /// 通过公开 Store 按集号升序取该季全部集。
 async fn episodes(db: &Db) -> Vec<ItemRow> {
     let (_, season) = tree(db).await;
-    let mut eps = ItemsStore::list_episodes(db, season.id, USER)
+    let mut eps = item_store::list_episodes(db, season.id, USER)
         .await
         .unwrap();
     eps.sort_by_key(|e| e.episode_number);
@@ -129,7 +142,7 @@ async fn merged_episode_range_is_virtual_library_scoped_and_idempotent() {
     assert_eq!(e4.id, virt_id, "真实文件应复用原虚拟行 id");
     assert_eq!(e4.is_virtual, 0, "真实文件命中后应转为实体集");
     assert_eq!(e4.library_id, Some(lib_id));
-    let sources = ItemsStore::list_media_sources(&db, e4.id).await.unwrap();
+    let sources = media_store::list_media_sources(&db, e4.id).await.unwrap();
     assert_eq!(sources.len(), 1, "实体化后应挂唯一媒体源");
 }
 
@@ -146,7 +159,7 @@ async fn merged_episode_placeholder_never_overwrites_real_episode() {
     assert_eq!(eps.len(), 2, "已有真实 E04 时不得再建虚拟重复行");
     let e4 = eps.iter().find(|e| e.episode_number == Some(4)).unwrap();
     assert_eq!(e4.is_virtual, 0, "已有真实集必须保持实体状态");
-    let sources = ItemsStore::list_media_sources(&db, e4.id).await.unwrap();
+    let sources = media_store::list_media_sources(&db, e4.id).await.unwrap();
     assert_eq!(sources.len(), 1);
     assert_eq!(
         sources[0].name.as_deref(),
@@ -171,7 +184,7 @@ async fn rescan_keeps_scraped_episode_title_unless_local_nfo_exists() {
         .unwrap();
 
     scan(&db, &lib).await;
-    let kept = ItemsStore::get_episode(&db, ep.id, USER)
+    let kept = item_store::get_episode(&db, ep.id, USER)
         .await
         .unwrap()
         .unwrap();
@@ -188,7 +201,7 @@ async fn rescan_keeps_scraped_episode_title_unless_local_nfo_exists() {
             .as_bytes(),
     );
     scan(&db, &lib).await;
-    let nfo = ItemsStore::get_episode(&db, ep.id, USER)
+    let nfo = item_store::get_episode(&db, ep.id, USER)
         .await
         .unwrap()
         .unwrap();
@@ -234,7 +247,7 @@ async fn virtual_episode_materializes_keeping_metadata_unless_nfo() {
 
     write_file(&season.join("Show S01E02.mkv"), b"real e02");
     scan(&db, &lib).await;
-    let e2 = ItemsStore::get_episode(&db, virtual_ids[0], USER)
+    let e2 = item_store::get_episode(&db, virtual_ids[0], USER)
         .await
         .unwrap()
         .unwrap();
@@ -247,7 +260,7 @@ async fn virtual_episode_materializes_keeping_metadata_unless_nfo() {
     );
     assert_eq!(scrape_state(&db, e2.id).await.0, "scraped");
     assert_eq!(
-        ItemsStore::list_media_sources(&db, e2.id)
+        media_store::list_media_sources(&db, e2.id)
             .await
             .unwrap()
             .len(),
@@ -260,7 +273,7 @@ async fn virtual_episode_materializes_keeping_metadata_unless_nfo() {
         "<episodedetails><title>NFO E03</title><plot>NFO 简介</plot></episodedetails>".as_bytes(),
     );
     scan(&db, &lib).await;
-    let e3 = ItemsStore::get_episode(&db, virtual_ids[1], USER)
+    let e3 = item_store::get_episode(&db, virtual_ids[1], USER)
         .await
         .unwrap()
         .unwrap();
@@ -314,7 +327,7 @@ async fn new_real_episode_queues_one_series_refresh_without_full_reset() {
     );
     let eps = episodes(&db).await;
     assert_eq!(eps.len(), 2, "新增一集后应有两集");
-    let old = ItemsStore::get_episode(&db, e1.id, USER)
+    let old = item_store::get_episode(&db, e1.id, USER)
         .await
         .unwrap()
         .unwrap();
@@ -647,4 +660,248 @@ async fn post_save_lease_is_invalidated_by_same_tmdb_reidentify() {
             .await
             .unwrap()
     );
+}
+
+/// 剧集刮削存储：保留已有季/集字段、返回真实行 ID，缺失本地季/集时不新建。
+#[tokio::test]
+async fn tv_metadata_store_preserves_fields_and_returns_real_rows() {
+    let (_dir, db, lib) = setup("meta-tv-store").await;
+    let season = lib.join("Show").join("Season 1");
+    write_file(&season.join("Show S01E01.mkv"), b"ep1");
+    scan(&db, &lib).await;
+    let (series, season_row) = tree(&db).await;
+    let ep = episodes(&db).await.remove(0);
+    let library_id = series.library_id.expect("剧集应有 library_id");
+    assert_eq!(
+        metadata_store::tv::series_library_id(&db, series.id)
+            .await
+            .unwrap(),
+        library_id
+    );
+
+    sqlx::query(
+        "UPDATE item SET title = '本地季名', description = '本地简介', date_air = '2020-01-01' \
+         WHERE id = ?",
+    )
+    .bind(season_row.id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let season_id = metadata_store::tv::save_season_metadata(
+        &db,
+        series.id,
+        1,
+        &metadata_store::tv::SeasonMetadata {
+            name: None,
+            overview: Some("TMDB 季简介"),
+            air_date: None,
+            vote_average: Some(8.5),
+        },
+        "2026-01-02T00:00:00.0000000Z",
+    )
+    .await
+    .unwrap();
+    assert_eq!(season_id, Some(season_row.id), "必须返回已有季的真实 ID");
+    let (title, description, air): (String, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT title, description, date_air FROM item WHERE id = ?")
+            .bind(season_row.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(title, "本地季名", "缺失的 TMDB 季名不得覆盖本地标题");
+    assert_eq!(description.as_deref(), Some("TMDB 季简介"));
+    assert_eq!(air.as_deref(), Some("2020-01-01"));
+    assert!(
+        metadata_store::tv::save_season_metadata(
+            &db,
+            series.id,
+            99,
+            &metadata_store::tv::SeasonMetadata {
+                name: Some("不存在的季"),
+                overview: None,
+                air_date: None,
+                vote_average: None,
+            },
+            "2026-01-02T00:00:00.0000000Z",
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "本地没有对应季时不创建季，返回 None"
+    );
+
+    sqlx::query("UPDATE item SET title = '本地集名', description = '本地集简介' WHERE id = ?")
+        .bind(ep.id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        metadata_store::tv::existing_episode_numbers(&db, season_row.id)
+            .await
+            .unwrap(),
+        vec![1]
+    );
+    let now = "2026-01-02T00:00:00.0000000Z";
+    let affected = metadata_store::tv::save_episode_metadata(
+        &db,
+        series.id,
+        1,
+        1,
+        &metadata_store::tv::EpisodeMetadata {
+            title: "TMDB 集名",
+            overview: None,
+            air_date: Some("2025-02-03"),
+            runtime_secs: Some(2400),
+            vote_average: Some(7.8),
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(affected, 1);
+    let (title, description, air, runtime): (String, Option<String>, Option<String>, Option<i64>) =
+        sqlx::query_as("SELECT title, description, date_air, runtime FROM item WHERE id = ?")
+            .bind(ep.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(title, "TMDB 集名");
+    assert_eq!(description.as_deref(), Some("本地集简介"));
+    assert_eq!(air.as_deref(), Some("2025-02-03"));
+    assert_eq!(runtime, Some(2400));
+
+    assert_eq!(
+        metadata_store::tv::latest_episode_id(&db, series.id, 1, 1)
+            .await
+            .unwrap(),
+        Some(ep.id)
+    );
+    assert_eq!(
+        metadata_store::tv::latest_episode_id(&db, series.id, 1, 99)
+            .await
+            .unwrap(),
+        None,
+        "本地不存在的集不返回其它集的 ID"
+    );
+    let affected = metadata_store::tv::save_episode_metadata(
+        &db,
+        series.id,
+        1,
+        99,
+        &metadata_store::tv::EpisodeMetadata {
+            title: "不存在的集",
+            overview: None,
+            air_date: None,
+            runtime_secs: None,
+            vote_average: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(affected, 0, "缺失的本地集不应被创建或误计为更新");
+}
+
+/// 虚拟季 INSERT 即使被触发器插入更高 ID 的干扰行，也返回本次真实季 ID。
+#[tokio::test]
+async fn virtual_season_returns_its_inserted_id_behind_trigger() {
+    let (_dir, db, _lib) = setup("meta-virtual-season").await;
+    for sql in [
+        "INSERT INTO library (id, name, collection_type) VALUES (1, 'lib', 'tvshows')",
+        "INSERT INTO item (id, type, library_id, title) VALUES (1, 'series', 1, 'Show')",
+        "CREATE TRIGGER inject_item AFTER INSERT ON item WHEN NEW.title <> 'decoy' \
+         BEGIN INSERT INTO item (type, parent_id, library_id, title) \
+               VALUES ('movie', NULL, NEW.library_id, 'decoy'); END",
+    ] {
+        sqlx::query(sql).execute(db.pool()).await.unwrap();
+    }
+    let now = "2026-01-02T00:00:00.0000000Z";
+    let id = metadata_store::tv::insert_virtual_season(&db, 1, 1, 2, "Season 2", now)
+        .await
+        .unwrap();
+    let decoy: i64 = sqlx::query_scalar("SELECT id FROM item WHERE title = 'decoy'")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_ne!(id, decoy, "不得把触发器插入的更高 ID 当成虚拟季");
+    let (parent, library, number, virtual_flag, title): (i64, i64, i64, i64, String) =
+        sqlx::query_as(
+            "SELECT parent_id, library_id, season_number, is_virtual, title \
+             FROM item WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!((parent, library, number, virtual_flag), (1, 1, 2, 1));
+    assert_eq!(title, "Season 2");
+    assert!(
+        metadata_store::tv::existing_episode_numbers(&db, id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// 刮削人物写入：返回真实 ID，空详情标记需回填；已有详情不重复回填且不被空值覆盖。
+#[tokio::test]
+async fn scraped_person_upsert_tracks_enrichment_and_keeps_existing_details() {
+    let (_dir, db, _lib) = setup("meta-person-store").await;
+    sqlx::query(
+        "CREATE TRIGGER inject_people AFTER INSERT ON people WHEN NEW.name <> 'decoy' \
+         BEGIN INSERT INTO people (tmdb_id, name) VALUES ('decoy', 'decoy'); END",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let now = "2026-01-02T00:00:00.0000000Z";
+    let first =
+        taxonomy_store::upsert_scraped_person(&db, 42, "Alice", Some("Original"), Some(1), now)
+            .await
+            .unwrap();
+    let decoy: i64 = sqlx::query_scalar("SELECT id FROM people WHERE tmdb_id = 'decoy'")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_ne!(first.id, decoy, "人物 upsert 必须返回本次真实 ID");
+    assert!(first.needs_enrich, "新建人物需要回填详情");
+    let stored: String = sqlx::query_scalar("SELECT name FROM people WHERE id = ?")
+        .bind(first.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(stored, "Alice");
+
+    let second = taxonomy_store::upsert_scraped_person(&db, 42, "Alice New", None, None, now)
+        .await
+        .unwrap();
+    assert_eq!(second.id, first.id, "同 TMDB ID 命中同一人物行");
+    assert!(second.needs_enrich, "详情仍为空时继续要求回填");
+    taxonomy_store::save_person_details(
+        &db,
+        first.id,
+        Some("Alice biography"),
+        Some("1970-01-01"),
+        Some("2070-01-01"),
+        now,
+    )
+    .await
+    .unwrap();
+    let third = taxonomy_store::upsert_scraped_person(&db, 42, "Alice Latest", None, None, now)
+        .await
+        .unwrap();
+    assert_eq!(third.id, first.id);
+    assert!(!third.needs_enrich, "已回填详情的人物不应重复抓取");
+    taxonomy_store::save_person_details(&db, first.id, None, None, None, now)
+        .await
+        .unwrap();
+    let (name, biography, birthday): (String, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT name, description, birthday FROM people WHERE id = ?")
+            .bind(first.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(name, "Alice Latest", "重复 upsert 应同步姓名");
+    assert_eq!(biography.as_deref(), Some("Alice biography"));
+    assert_eq!(birthday.as_deref(), Some("1970-01-01"));
 }

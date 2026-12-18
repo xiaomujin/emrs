@@ -38,9 +38,6 @@ use user_data::{
 /// 认证组：Items 系列端点（受 Timeout 层约束）。
 pub fn authenticated() -> Router<AppState> {
     Router::new()
-        // Items 列表
-        // .route("/Items", get(items_list))
-        // .route("/Items/{id}", get(item_by_id))
         .route(
             "/Items/{id}/PlaybackInfo",
             get(playback_info).post(playback_info),

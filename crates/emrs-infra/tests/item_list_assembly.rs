@@ -5,7 +5,7 @@
 //! `season`/`series` 层级回溯、`user_item_data` 进度仍能在应用层正确补全到完整 `ItemRow`。
 
 use emrs_core::config::StorageConfig;
-use emrs_infra::stores::{ItemRow, ItemsStore};
+use emrs_infra::stores::{ItemRow, item_store};
 
 fn tmp_sqlite_dsn(tag: &str) -> String {
     let dir = emrs_infra::test_support::temp_dir(&format!("listasm-{tag}"));
@@ -236,7 +236,7 @@ async fn list_episodes_backfills_media_and_chain() {
     let db = setup_db(&tmp_sqlite_dsn("episodes")).await;
     let (_lib, series, season, ep1, ep2, _movie) = seed(&db).await;
 
-    let rows = ItemsStore::list_episodes(&db, season, 1).await.unwrap();
+    let rows = item_store::list_episodes(&db, season, 1).await.unwrap();
     assert_eq!(rows.len(), 2, "两集都应返回");
     assert_eq!(rows[0].id, ep1, "应按 episode_number 升序");
 
@@ -259,7 +259,7 @@ async fn get_episode_assembles_full_row() {
     let db = setup_db(&tmp_sqlite_dsn("getep")).await;
     let (_lib, series, season, ep1, _ep2, _movie) = seed(&db).await;
 
-    let row = ItemsStore::get_episode(&db, ep1, 1).await.unwrap();
+    let row = item_store::get_episode(&db, ep1, 1).await.unwrap();
     let e = row.expect("episode 详情应存在");
     assert_eq!(e.item_type, "Episode");
     assert_eq!(e.season_id, Some(season));
@@ -277,7 +277,7 @@ async fn get_episode_rejects_non_episode() {
     let db = setup_db(&tmp_sqlite_dsn("notep")).await;
     let (_lib, _series, _season, _ep1, _ep2, movie) = seed(&db).await;
     assert!(
-        ItemsStore::get_episode(&db, movie, 1)
+        item_store::get_episode(&db, movie, 1)
             .await
             .unwrap()
             .is_none()
@@ -296,7 +296,7 @@ async fn list_active_sessions_filters_and_backfills() {
     // movie：有进度但 play_count=0 → 排除（需 play_count>0）。
     mark(&db, 1, movie, 0, 0, 30_000_000, 0).await;
 
-    let rows = ItemsStore::list_active_sessions(&db, 1).await.unwrap();
+    let rows = item_store::list_active_sessions(&db, 1).await.unwrap();
     assert_eq!(rows.len(), 1, "只有 ep1 处于进行中");
     let e = &rows[0];
     assert_eq!(e.id, ep1);
@@ -315,7 +315,7 @@ async fn list_favorites_backfills_and_counts() {
     mark(&db, 1, movie, 0, 0, 0, 1).await; // 收藏 movie
     mark(&db, 1, ep2, 0, 0, 0, 0).await; // 未收藏
 
-    let r = ItemsStore::list_favorites(&db, 1, None, 50, 0)
+    let r = item_store::list_favorites(&db, 1, None, 50, 0)
         .await
         .unwrap();
     assert_eq!(r.total, 2);
@@ -329,7 +329,7 @@ async fn list_favorites_backfills_and_counts() {
     assert!(!r.items.iter().any(|x| x.id == ep2));
 
     // 类型过滤：只要 movie → 仅 movie。
-    let movies = ItemsStore::list_favorites(&db, 1, Some("Movie"), 50, 0)
+    let movies = item_store::list_favorites(&db, 1, Some("Movie"), 50, 0)
         .await
         .unwrap();
     assert_eq!(movies.total, 1);
@@ -343,7 +343,10 @@ async fn list_next_up_finished_anchor_advances() {
     let (_lib, series, _season, ep1, ep2, _movie) = seed(&db).await;
     mark(&db, 1, ep1, 1, 1, 1_430_000_000, 0).await; // ep1 已看完 = anchor
 
-    let rows = ItemsStore::list_next_up(&db, 1, None, 20, 0).await.unwrap();
+    let rows = item_store::list_next_up_page(&db, 1, None, 20, 0)
+        .await
+        .unwrap()
+        .items;
     assert_eq!(rows.len(), 1, "同剧只一条");
     assert_eq!(rows[0].id, ep2);
     assert_eq!(rows[0].series_name.as_deref(), Some("骸骨骑士"));
@@ -351,9 +354,10 @@ async fn list_next_up_finished_anchor_advances() {
     assert_eq!(rows[0].episode_number, Some(2));
 
     // 有 series_id（下钻）：该剧所有未看完真实集 = ep2。
-    let scoped = ItemsStore::list_next_up(&db, 1, Some(series), 20, 0)
+    let scoped = item_store::list_next_up_page(&db, 1, Some(series), 20, 0)
         .await
-        .unwrap();
+        .unwrap()
+        .items;
     assert_eq!(scoped.len(), 1);
     assert_eq!(scoped[0].id, ep2);
     assert_eq!(scoped[0].series_id, Some(series));
@@ -366,7 +370,10 @@ async fn list_next_up_unfinished_anchor_continues_it() {
     let (_lib, _series, _season, ep1, ep2, _movie) = seed(&db).await;
     mark(&db, 1, ep1, 0, 1, 600_000_000, 0).await; // ep1 看到一半 = anchor，未看完
 
-    let rows = ItemsStore::list_next_up(&db, 1, None, 20, 0).await.unwrap();
+    let rows = item_store::list_next_up_page(&db, 1, None, 20, 0)
+        .await
+        .unwrap()
+        .items;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, ep1, "anchor 未看完应续 anchor");
     assert_eq!(rows[0].play_ms, 60_000);
@@ -382,7 +389,10 @@ async fn list_next_up_excludes_never_started() {
     let e1 = ins_ep(&db, lib, season, "冷01", 1, 1, false).await;
     ins_media(&db, e1, "u-cold", 1000).await; // 只有文件，无 user_item_data
 
-    let rows = ItemsStore::list_next_up(&db, 1, None, 20, 0).await.unwrap();
+    let rows = item_store::list_next_up_page(&db, 1, None, 20, 0)
+        .await
+        .unwrap()
+        .items;
     assert!(rows.is_empty(), "没开播过的剧不应出现在 NextUp");
 }
 
@@ -399,7 +409,10 @@ async fn list_next_up_skips_virtual() {
     ins_media(&db, e3, "u-q03", 1000).await;
     mark(&db, 1, e1, 1, 1, 1_000_000_000, 0).await; // anchor 看完
 
-    let rows = ItemsStore::list_next_up(&db, 1, None, 20, 0).await.unwrap();
+    let rows = item_store::list_next_up_page(&db, 1, None, 20, 0)
+        .await
+        .unwrap()
+        .items;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, e3, "应跳过虚拟 缺02 取 缺03");
 }
@@ -420,9 +433,10 @@ async fn list_next_up_scoped_returns_current_season_and_excludes_next() {
     let _e5 = ins_ep(&db, lib, season2, "长02x2", 2, 2, false).await;
     mark(&db, 1, e1, 1, 1, 1_000_000_000, 0).await; // e1 看完 = anchor（在第 1 季）
 
-    let rows = ItemsStore::list_next_up(&db, 1, Some(series), 30, 0)
+    let rows = item_store::list_next_up_page(&db, 1, Some(series), 30, 0)
         .await
-        .unwrap();
+        .unwrap()
+        .items;
     assert_eq!(
         rows.iter().map(|r| r.id).collect::<Vec<_>>(),
         vec![e2, e3],
@@ -446,9 +460,10 @@ async fn list_next_up_scoped_current_season_done_returns_empty() {
     mark(&db, 1, e1, 1, 1, 1_000_000_000, 0).await;
     mark(&db, 1, e2, 1, 1, 1_000_000_000, 0).await; // S1 全看完 = anchor 在 S1E2
 
-    let rows = ItemsStore::list_next_up(&db, 1, Some(series), 30, 0)
+    let rows = item_store::list_next_up_page(&db, 1, Some(series), 30, 0)
         .await
-        .unwrap();
+        .unwrap()
+        .items;
     assert!(
         rows.is_empty(),
         "正在看的季已看完，不应跨到没看过的第 2 季 → 空"
@@ -465,9 +480,10 @@ async fn list_next_up_scoped_never_started_returns_empty() {
     let _e2 = ins_ep(&db, lib, season, "新02", 1, 2, false).await;
     // 无任何 user_item_data。
 
-    let rows = ItemsStore::list_next_up(&db, 1, Some(series), 30, 0)
+    let rows = item_store::list_next_up_page(&db, 1, Some(series), 30, 0)
         .await
-        .unwrap();
+        .unwrap()
+        .items;
     assert!(rows.is_empty(), "没看过的剧没有「接下来」，不回退第 1 集");
 }
 #[tokio::test]
@@ -489,7 +505,10 @@ async fn list_next_up_orders_by_recent_first() {
         reps.push(e2);
     }
 
-    let rows = ItemsStore::list_next_up(&db, 1, None, 20, 0).await.unwrap();
+    let rows = item_store::list_next_up_page(&db, 1, None, 20, 0)
+        .await
+        .unwrap()
+        .items;
     assert_eq!(
         rows.iter().map(|r| r.id).collect::<Vec<_>>(),
         vec![reps[2], reps[1], reps[0]],
@@ -516,8 +535,14 @@ async fn list_next_up_paginates_offset() {
         reps.push(e2);
     }
     // 全序 [新, 中, 旧] = [reps[2], reps[1], reps[0]]。
-    let page0 = ItemsStore::list_next_up(&db, 1, None, 2, 0).await.unwrap();
-    let page1 = ItemsStore::list_next_up(&db, 1, None, 2, 2).await.unwrap();
+    let page0 = item_store::list_next_up_page(&db, 1, None, 2, 0)
+        .await
+        .unwrap()
+        .items;
+    let page1 = item_store::list_next_up_page(&db, 1, None, 2, 2)
+        .await
+        .unwrap()
+        .items;
     assert_eq!(
         page0.iter().map(|r| r.id).collect::<Vec<_>>(),
         vec![reps[2], reps[1]],
@@ -544,9 +569,10 @@ async fn list_next_up_scoped_paginates_offset() {
     }
     mark(&db, 1, e1, 1, 1, 1_000_000_000, 0).await; // e1 看完 = anchor → 候选 [e2, e3]
 
-    let page = ItemsStore::list_next_up(&db, 1, Some(series), 1, 1)
+    let page = item_store::list_next_up_page(&db, 1, Some(series), 1, 1)
         .await
-        .unwrap();
+        .unwrap()
+        .items;
     assert_eq!(
         page.iter().map(|r| r.id).collect::<Vec<_>>(),
         vec![e3],

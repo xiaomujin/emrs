@@ -11,7 +11,7 @@ use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use emrs_core::auth::{AuthContext, DeviceInfo, token_hash};
-use emrs_infra::auth_store::AuthStore;
+use emrs_infra::stores::auth_store::AuthStore;
 use std::time::Instant;
 
 use crate::state::AppState;
@@ -125,7 +125,10 @@ fn urldecode(s: &str) -> String {
     while i < bytes.len() {
         match bytes[i] {
             // `%` 后两个 hex 位齐全才解码；否则按字面 `%` 输出
-            b'%' if hex_val(bytes.get(i + 1)).and(hex_val(bytes.get(i + 2))).is_some() => {
+            b'%' if hex_val(bytes.get(i + 1))
+                .and(hex_val(bytes.get(i + 2)))
+                .is_some() =>
+            {
                 let hi = hex_val(bytes.get(i + 1)).unwrap();
                 let lo = hex_val(bytes.get(i + 2)).unwrap();
                 out.push(hi * 16 + lo);
@@ -338,7 +341,9 @@ fn text_response(status: StatusCode, body: &str) -> Response {
 /// 只用于 JSON 组；流式播放路由绝不能加（防长播掐断）。
 pub async fn api_timeout(req: Request, next: Next) -> Response {
     const API_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-    tokio::time::timeout(API_TIMEOUT, next.run(req)).await.unwrap_or_else(|_| text_response(StatusCode::REQUEST_TIMEOUT, "请求超时"))
+    tokio::time::timeout(API_TIMEOUT, next.run(req))
+        .await
+        .unwrap_or_else(|_| text_response(StatusCode::REQUEST_TIMEOUT, "请求超时"))
 }
 
 #[cfg(test)]

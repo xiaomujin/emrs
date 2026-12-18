@@ -15,8 +15,8 @@ use emby_proto::{
     library_id, studio_id,
 };
 use emrs_infra::db::Db;
-use emrs_infra::stores::{ItemRow, ItemsStore};
 use emrs_infra::stores::taxonomy_store::ItemTaxonomy;
+use emrs_infra::stores::{ItemRow, media_store};
 
 /// 类型化 Emby item DTO：`ItemRow` → `ItemDto`，serde 直接序列化到字节，
 /// 跳过 `serde_json::Value` 树（省每 item ~30 次 String-key 分配）。
@@ -163,9 +163,9 @@ fn external_urls_for(item: &ItemRow) -> Vec<ExternalUrlDto> {
 /// [`attach_media_sources`] 单独填入，列表路径保持 `None`。
 ///
 /// `counts`：folder 项（Season/Series）的 `(recursive_total, unplayed, season_count)`，由
-/// [`ItemsStore::child_counts_batch`] 预取；`Some` 且本项是 folder 时填
+/// [`emrs_infra::stores::item_store::child_counts_batch`] 预取；`Some` 且本项是 folder 时填
 /// `RecursiveItemCount` / `ChildCount`(Season=总集数、Series=季数) / `UserData.UnplayedItemCount`。
-/// `dims`：Episode 的 `(width, height)`，由 [`ItemsStore::video_dims_batch`]
+/// `dims`：Episode 的 `(width, height)`，由 [`emrs_infra::stores::media_store::video_dims_batch`]
 /// 预取；`Some` 且本项是 Episode 时填顶层 `Width` / `Height`。列表路径未预取时
 /// 传 `None`，对应字段省略。
 pub fn item_to_json(
@@ -475,7 +475,7 @@ pub async fn attach_media_sources(
     if !matches!(item.item_type.as_str(), "Movie" | "Episode") {
         return;
     }
-    if let Ok(sources) = ItemsStore::list_media_sources(db, item.id).await
+    if let Ok(sources) = media_store::list_media_sources(db, item.id).await
         && let Ok(media_sources) = media_sources_json_all(db, signing_key, user_id, &sources).await
         && !media_sources.is_empty()
     {
@@ -485,8 +485,8 @@ pub async fn attach_media_sources(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::shared::test_row;
+    use super::*;
 
     use serde_json::json;
 

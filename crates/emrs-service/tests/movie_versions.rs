@@ -1,6 +1,7 @@
 //! 第 2 阶段多版本回归：翻拍电影分开、同片多版本与同集多版本共存，重扫保留用户数据与源身份。
 //!
-//! 使用真实 `Scanner` 扫描临时文件、临时 SQLite 与公开 `ItemsStore`/`PlaybackStore`，
+//! 使用真实 `Scanner` 扫描临时文件、临时 SQLite 与公开的 `item_store`/`media_store`/
+//! `user_data_store` 接口，
 //! 不访问外网；先以失败用例记录当前业务缺陷，供后续实现转绿。
 
 use std::collections::BTreeMap;
@@ -8,9 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use emrs_core::config::StorageConfig;
+use emrs_core::query::{ItemQuery, ItemType};
 use emrs_infra::db::Db;
 use emrs_infra::scanner::Scanner;
-use emrs_infra::stores::{ItemRow, ItemsStore, PlaybackStore};
+use emrs_infra::stores::{ItemRow, item_store, media_store, user_data_store};
 
 /// 测试用户 id。
 const USER: i64 = 1;
@@ -48,7 +50,7 @@ async fn scan(db: &Arc<Db>, library: &Path) {
 
 /// 断言来源文件名集合，返回「来源文件名 → 媒体源 uuid」映射（不依赖返回顺序）。
 async fn expect_sources(db: &Db, item_id: i64, expected: &[&str]) -> BTreeMap<String, String> {
-    let sources = ItemsStore::list_media_sources(db, item_id).await.unwrap();
+    let sources = media_store::list_media_sources(db, item_id).await.unwrap();
     assert_eq!(
         sources.len(),
         expected.len(),
@@ -66,25 +68,35 @@ async fn expect_sources(db: &Db, item_id: i64, expected: &[&str]) -> BTreeMap<St
     map
 }
 
-/// 通过公开 PlaybackStore 写入收藏与播放进度。
+/// 通过公开用户数据 store 写入收藏与播放进度。
 async fn save_user_state(db: &Db, item_id: i64, play_ms: i64) {
-    PlaybackStore::toggle_favorite(db, USER, item_id, true)
+    user_data_store::toggle_favorite(db, USER, item_id, true)
         .await
         .unwrap();
-    PlaybackStore::upsert_progress(db, USER, item_id, play_ms, false)
+    user_data_store::upsert_progress(db, USER, item_id, play_ms, false)
         .await
         .unwrap();
 }
 
 /// 通过公开 Store 取唯一的剧集条目（Series → Season → Episodes）。
 async fn only_episode(db: &Db) -> ItemRow {
-    let series = ItemsStore::list_series(db, USER, 50, 0).await.unwrap();
+    let series = item_store::query_items(
+        db,
+        &ItemQuery {
+            user_id: USER,
+            item_types: vec![ItemType::Series],
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(series.total, 1, "应只有一部剧");
     let series_id = series.items[0].id;
-    let seasons = ItemsStore::list_seasons(db, series_id).await.unwrap();
+    let seasons = item_store::list_seasons(db, series_id).await.unwrap();
     assert_eq!(seasons.len(), 1, "应只有一个季");
     let season_id = seasons[0].id;
-    let episodes = ItemsStore::list_episodes(db, season_id, USER)
+    let episodes = item_store::list_episodes(db, season_id, USER)
         .await
         .unwrap();
     assert_eq!(episodes.len(), 1, "同季同集的不同版本应属于同一个剧集条目");
@@ -100,7 +112,17 @@ async fn remakes_with_different_years_stay_separate() {
     write_file(&movies.join("Remake (2020).mkv"));
     scan(&db, &library).await;
 
-    let list = ItemsStore::list_movies(&db, USER, 50, 0).await.unwrap();
+    let list = item_store::query_items(
+        &db,
+        &ItemQuery {
+            user_id: USER,
+            item_types: vec![ItemType::Movie],
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(list.total, 2, "同名不同年份应保留两部独立电影");
     let by_year: BTreeMap<i64, &ItemRow> = list
         .items
@@ -128,7 +150,17 @@ async fn movie_versions_share_item_and_survive_rescan() {
     write_file(&movies.join("Feature (2022).2160p.mkv"));
     scan(&db, &library).await;
 
-    let list = ItemsStore::list_movies(&db, USER, 50, 0).await.unwrap();
+    let list = item_store::query_items(
+        &db,
+        &ItemQuery {
+            user_id: USER,
+            item_types: vec![ItemType::Movie],
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(list.total, 1, "同片名同年份的两个版本应归为同一部电影");
     let movie = &list.items[0];
     assert_eq!(movie.title, "Feature");
@@ -141,12 +173,22 @@ async fn movie_versions_share_item_and_survive_rescan() {
     save_user_state(&db, movie_id, 90_000).await;
     scan(&db, &library).await;
 
-    let after = ItemsStore::list_movies(&db, USER, 50, 0).await.unwrap();
+    let after = item_store::query_items(
+        &db,
+        &ItemQuery {
+            user_id: USER,
+            item_types: vec![ItemType::Movie],
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(after.total, 1, "重扫不应产生重复电影条目");
     assert_eq!(after.items[0].id, movie_id, "重扫应复用同一电影条目");
     let again = expect_sources(&db, movie_id, &files).await;
     assert_eq!(again, first, "源 uuid 重扫应稳定");
-    let item = ItemsStore::get_item(&db, movie_id, USER).await.unwrap();
+    let item = item_store::get_item(&db, movie_id, USER).await.unwrap();
     let item = item.unwrap();
     assert_eq!(item.is_favorite, 1, "收藏应保留");
     assert_eq!(item.play_ms, 90_000, "播放进度应保留");
@@ -178,7 +220,7 @@ async fn episode_versions_share_item_and_survive_rescan() {
     assert_eq!(after.id, episode_id, "重扫应复用同一剧集条目");
     let again = expect_sources(&db, episode_id, &files).await;
     assert_eq!(again, first, "源 uuid 重扫应稳定");
-    let item = ItemsStore::get_episode(&db, episode_id, USER).await;
+    let item = item_store::get_episode(&db, episode_id, USER).await;
     let item = item.unwrap().unwrap();
     assert_eq!(item.is_favorite, 1, "收藏应保留");
     assert_eq!(item.play_ms, 45_000, "播放进度应保留");

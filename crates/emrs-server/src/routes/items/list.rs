@@ -14,9 +14,9 @@ use emrs_core::query::{
     ItemQuery, ItemSortBy, ItemType, SortOrder, normalize_limit, normalize_search_term,
     normalize_start,
 };
-use emrs_infra::stores::image_store::ImageTypeIds;
-use emrs_infra::stores::taxonomy_store::ItemTaxonomy;
-use emrs_infra::stores::{ItemRow, ItemsStore, ResumeEntry};
+use emrs_infra::stores::image_store::{self, ImageTypeIds};
+use emrs_infra::stores::taxonomy_store::{self, ItemTaxonomy};
+use emrs_infra::stores::{ItemRow, ResumeEntry, item_store, library_store, media_store};
 
 use super::{
     ItemsQuery, SeasonQuery, parse_generic_id, parse_genre_ids, parse_id, parse_item_ids,
@@ -36,7 +36,7 @@ async fn preload_image_flags(
             ids.push(sid);
         }
     }
-    ItemsStore::image_ids_batch(&st.db, &ids)
+    image_store::image_ids_batch(&st.db, &ids)
         .await
         .unwrap_or_default()
 }
@@ -47,7 +47,7 @@ async fn preload_taxonomy(
     items: &[ItemRow],
 ) -> std::collections::HashMap<i64, ItemTaxonomy> {
     let ids: Vec<i64> = items.iter().map(|i| i.id).collect();
-    ItemsStore::taxonomy_batch(&st.db, &ids)
+    taxonomy_store::taxonomy_batch(&st.db, &ids)
         .await
         .unwrap_or_default()
 }
@@ -59,7 +59,7 @@ async fn preload_child_counts(
     items: &[ItemRow],
     user_id: i64,
 ) -> std::collections::HashMap<i64, (i64, i64, Option<i64>)> {
-    ItemsStore::child_counts_batch(&st.db, items, user_id)
+    item_store::child_counts_batch(&st.db, items, user_id)
         .await
         .unwrap_or_default()
 }
@@ -70,7 +70,7 @@ async fn preload_video_dims(
     items: &[ItemRow],
 ) -> std::collections::HashMap<i64, (Option<i64>, Option<i64>)> {
     let ids: Vec<i64> = items.iter().map(|i| i.id).collect();
-    ItemsStore::video_dims_batch(&st.db, &ids)
+    media_store::video_dims_batch(&st.db, &ids)
         .await
         .unwrap_or_default()
 }
@@ -95,91 +95,21 @@ fn item_json(
     )
 }
 
-/// 按 ItemId 加载完整 ItemRow（按 `item.type` 列分派查询）。
-/// 仅被注释掉的 `/Items/{id}` 详情路由使用，恢复后取消该 allow。
-#[allow(dead_code)]
-async fn load_item(st: &AppState, user_id: i64, raw_id: &str) -> Option<ItemRow> {
-    let id = parse_id(raw_id)?;
-    load_item_by_id(st, user_id, id).await
-}
-
 /// 按已解析的 item.id 加载完整 ItemRow（按 `item.type` 列分派查询）。
 async fn load_item_by_id(st: &AppState, user_id: i64, id: i64) -> Option<ItemRow> {
-    let ty = ItemsStore::get_item_type(&st.db, id).await.ok().flatten()?;
+    let ty = item_store::get_item_type(&st.db, id).await.ok().flatten()?;
     let row = match ty.as_str() {
-        "episode" => ItemsStore::get_episode(&st.db, id, user_id).await,
-        "season" => ItemsStore::get_season(&st.db, id, user_id).await,
-        _ => ItemsStore::get_item(&st.db, id, user_id).await,
+        "episode" => item_store::get_episode(&st.db, id, user_id).await,
+        "season" => item_store::get_season(&st.db, id, user_id).await,
+        _ => item_store::get_item(&st.db, id, user_id).await,
     };
     row.ok().flatten()
 }
 
-// /// GET /Items：列表（分 Movies + Series 两类）。
-// pub(super) async fn items_list(
-//     State(st): State<AppState>,
-//     Query(q): Query<ItemsQuery>,
-// ) -> Response {
-//     let limit = q.limit.unwrap_or(100).min(200);
-//     let start = q.start_index.unwrap_or(0);
-//     let library_id = parent_library_id(&q.parent_id);
-//
-//     // 根据 include_item_types 选择查询
-//     let types = q.include_item_types.as_deref().unwrap_or("");
-//     let result = if types.contains("Series") {
-//         ItemsStore::list_series_by_library(&st.db, library_id, limit, start).await
-//     } else {
-//         ItemsStore::list_movies_by_library(&st.db, library_id, limit, start).await
-//     };
-//
-//     match result {
-//         Ok(r) => {
-//             let flags = preload_image_flags(&st, &r.items).await;
-//             let items = r
-//                 .items
-//                 .iter()
-//                 .map(|i| item_json(&st, &flags, i))
-//                 .collect::<Vec<_>>();
-//             axum::Json(ItemsResponse {
-//                 items,
-//                 total_record_count: r.total as usize,
-//             })
-//             .into_response()
-//         }
-//         Err(e) => {
-//             tracing::error!(error = ?e, "items list failed");
-//             (StatusCode::INTERNAL_SERVER_ERROR, "查询失败").into_response()
-//         }
-//     }
-// }
-
-// /// GET /Items/{id}：详情。
-// pub(super) async fn item_by_id(
-//     State(st): State<AppState>,
-//     axum::Extension(ctx): axum::Extension<AuthContext>,
-//     Path(id): Path<String>,
-// ) -> Response {
-//     match load_item(&st, ctx.user_id, &id).await {
-//         Some(item) => {
-//             let flags = preload_image_flags(&st, std::slice::from_ref(&item)).await;
-//             let mut v = item_json(&st, &flags, &item);
-//             attach_media_sources(
-//                 &st.db,
-//                 st.cfg.playback.signing_key.as_deref(),
-//                 ctx.user_id,
-//                 &item,
-//                 &mut v,
-//             )
-//             .await;
-//             axum::Json(v).into_response()
-//         }
-//         None => StatusCode::NOT_FOUND.into_response(),
-//     }
-// }
-
 /// GET /Users/{user_id}/Views：用户媒体库视图（CollectionFolder）。
 pub(super) async fn users_views(State(st): State<AppState>, Path(_user_id): Path<i64>) -> Response {
     let server_id = &st.cfg.emby.server_id;
-    match ItemsStore::list_libraries(&st.db).await {
+    match library_store::list_libraries(&st.db).await {
         Ok(views) => {
             let items: Vec<CollectionFolderView> = views
                 .iter()
@@ -214,9 +144,9 @@ pub(super) async fn users_items(
         // 裸数字/非法前缀 → 无有效父级，返回空
         Some(None) => return render_media_cards(&st, Vec::new(), 0).await,
         Some(Some((IdKind::Library, lid))) => Some(lid),
-        Some(Some((IdKind::Item, pid))) => match ItemsStore::get_item_type(&st.db, pid).await {
+        Some(Some((IdKind::Item, pid))) => match item_store::get_item_type(&st.db, pid).await {
             Ok(Some(t)) if t == "series" => {
-                return match ItemsStore::list_seasons(&st.db, pid).await {
+                return match item_store::list_seasons(&st.db, pid).await {
                     Ok(v) => {
                         let (page, total) = paginate_drilldown(v, &q);
                         render_season_cards(&st, user_id, page, total).await
@@ -228,7 +158,7 @@ pub(super) async fn users_items(
                 };
             }
             Ok(Some(t)) if t == "season" => {
-                return match ItemsStore::list_episodes(&st.db, pid, user_id).await {
+                return match item_store::list_episodes(&st.db, pid, user_id).await {
                     Ok(v) => {
                         let (page, total) = paginate_drilldown(v, &q);
                         render_episode_cards(&st, page, total).await
@@ -250,7 +180,7 @@ pub(super) async fn users_items(
     let Some(query) = build_item_query(user_id, library_id, &q) else {
         return render_media_cards(&st, Vec::new(), 0).await;
     };
-    match ItemsStore::query_items(&st.db, &query).await {
+    match item_store::query_items(&st.db, &query).await {
         Ok(r) => render_media_cards(&st, r.items, r.total).await,
         Err(e) => {
             tracing::error!(error = %e, "users_items failed");
@@ -442,7 +372,7 @@ async fn render_next_up(st: &AppState, items: Vec<ItemRow>, total: i64) -> Respo
 /// `BackdropImageTags` 恒空数组，不输出任何上级剧集图片字段。
 async fn render_resume_cards(st: &AppState, items: Vec<ResumeEntry>, total: i64) -> Response {
     let ids: Vec<i64> = items.iter().map(|i| i.id).collect();
-    let primary = ItemsStore::image_primary_batch(&st.db, &ids)
+    let primary = image_store::image_primary_batch(&st.db, &ids)
         .await
         .unwrap_or_default();
     let sid = &st.cfg.emby.server_id;
@@ -474,7 +404,7 @@ pub(super) async fn users_resume(
         Some(Some((IdKind::Item, iid))) => (None, Some(iid)),
         Some(Some(_)) => return render_resume_cards(&st, Vec::new(), 0).await,
     };
-    match ItemsStore::list_resume_page(&st.db, user_id, library_id, parent_item, limit, start).await
+    match item_store::list_resume_page(&st.db, user_id, library_id, parent_item, limit, start).await
     {
         Ok(r) => render_resume_cards(&st, r.items, r.total).await,
         Err(e) => {
@@ -499,7 +429,7 @@ pub(super) async fn users_latest(
         Some(Some((IdKind::Library, lid))) => Some(lid),
         Some(Some(_)) => return axum::Json(Vec::<LatestItemJson>::new()).into_response(),
     };
-    match ItemsStore::list_latest(&st.db, user_id, library_id, limit).await {
+    match item_store::list_latest(&st.db, user_id, library_id, limit).await {
         Ok(items) => {
             let flags = preload_image_flags(&st, &items).await;
             let tax = preload_taxonomy(&st, &items).await;
@@ -563,11 +493,11 @@ async fn item_detail(st: &AppState, ctx: AuthContext, item_id: i64) -> Response 
 
 /// Person 详情（`/Users/{uid}/Items/p-{id}`）：返回 People DTO。
 async fn person_detail(st: &AppState, person_id: i64) -> Response {
-    match ItemsStore::get_person(&st.db, person_id).await {
+    match taxonomy_store::get_person(&st.db, person_id).await {
         Ok(Some(person)) => {
             // 人员头像图片行 id（parent_type='people'，复用 item_image 表）
             let primary_image_id =
-                ItemsStore::get_image_path(&st.db, "people", person_id, "Primary", 0)
+                image_store::get_image_path(&st.db, "people", person_id, "Primary", 0)
                     .await
                     .ok()
                     .flatten()
@@ -624,7 +554,7 @@ pub(super) async fn shows_next_up(
             }
         },
     };
-    match ItemsStore::list_next_up_page(&st.db, user_id, series_id, limit, start).await {
+    match item_store::list_next_up_page(&st.db, user_id, series_id, limit, start).await {
         Ok(r) => render_next_up(&st, r.items, r.total).await,
         Err(e) => {
             tracing::error!(error = %e, "list_next_up failed");
@@ -642,7 +572,7 @@ pub(super) async fn shows_seasons(
     let Some(series_id) = parse_id(&id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if ItemsStore::get_item_type(&st.db, series_id)
+    if item_store::get_item_type(&st.db, series_id)
         .await
         .ok()
         .flatten()
@@ -651,7 +581,7 @@ pub(super) async fn shows_seasons(
     {
         return StatusCode::NOT_FOUND.into_response();
     }
-    match ItemsStore::list_seasons(&st.db, series_id).await {
+    match item_store::list_seasons(&st.db, series_id).await {
         Ok(items) => {
             let total = items.len();
             render_season_cards(&st, ctx.user_id, items, total).await
@@ -674,7 +604,7 @@ pub(super) async fn shows_episodes(
     let Some(season_id) = q.season_id.as_deref().and_then(parse_id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if ItemsStore::get_item_type(&st.db, season_id)
+    if item_store::get_item_type(&st.db, season_id)
         .await
         .ok()
         .flatten()
@@ -684,7 +614,7 @@ pub(super) async fn shows_episodes(
         return StatusCode::NOT_FOUND.into_response();
     }
     let user_id = ctx.user_id;
-    match ItemsStore::list_episodes(&st.db, season_id, user_id).await {
+    match item_store::list_episodes(&st.db, season_id, user_id).await {
         Ok(items) => {
             let total = items.len();
             render_episode_cards(&st, items, total).await
@@ -709,7 +639,7 @@ pub(super) async fn item_similar(
     };
     let user_id = q.user_id.unwrap_or(ctx.user_id);
     let limit = q.limit.unwrap_or(20).min(50);
-    match ItemsStore::list_similar(&st.db, user_id, num_id, limit).await {
+    match item_store::list_similar(&st.db, user_id, num_id, limit).await {
         Ok(r) => render_media_cards(&st, r.items, r.total).await,
         Err(e) => {
             tracing::error!(error = %e, "list_similar failed");

@@ -58,64 +58,27 @@ async fn normalize_paths(raw: &[String]) -> Vec<String> {
     out
 }
 
-/// 查一个库的全部挂载点路径（按 sort_order, id 排序）。
-async fn fetch_library_paths(
-    pool: &sqlx::AnyPool,
-    library_id: i64,
-) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar::<_, String>(
-        "SELECT path FROM library_path WHERE library_id = ? ORDER BY sort_order, id",
-    )
-    .bind(library_id)
-    .fetch_all(pool)
-    .await
-}
-
-/// 批量查多个库的挂载点，返回 `library_id -> [path...]`（各自按 sort_order, id 排序）。
-async fn fetch_paths_by_library(
-    pool: &sqlx::AnyPool,
-) -> Result<std::collections::HashMap<i64, Vec<String>>, sqlx::Error> {
-    let rows = sqlx::query_as::<_, (i64, String)>(
-        "SELECT library_id, path FROM library_path ORDER BY library_id, sort_order, id",
-    )
-    .fetch_all(pool)
-    .await?;
-    let mut map: std::collections::HashMap<i64, Vec<String>> = std::collections::HashMap::new();
-    for (lib_id, path) in rows {
-        map.entry(lib_id).or_default().push(path);
-    }
-    Ok(map)
-}
-
 /// GET /admin/libraries：列出所有库。
 pub(super) async fn list_libraries(State(st): State<AppState>) -> Response {
     // 返回全部挂载点 paths（按 sort_order, id 排序）。
     // 一次批取所有 library_path 分组，避免逐库查询的 N+1。
-    let lib_rows = sqlx::query_as::<_, (i64, String, String, String)>(
-        "SELECT id, name, created_at, collection_type FROM library ORDER BY id",
-    )
-    .fetch_all(st.db.pool())
-    .await;
-    let paths_map = fetch_paths_by_library(st.db.pool()).await;
-
-    match (lib_rows, paths_map) {
-        (Ok(list), Ok(map)) => {
+    match library_store::list_libraries_with_paths(&st.db).await {
+        Ok(list) => {
             let items: Vec<Value> = list
                 .into_iter()
-                .map(|(id, name, created_at, collection_type)| {
-                    let paths = map.get(&id).cloned().unwrap_or_default();
+                .map(|entry| {
                     json!({
-                        "id": id,
-                        "name": name,
-                        "paths": paths,
-                        "created_at": created_at,
-                        "collection_type": collection_type,
+                        "id": entry.library.id,
+                        "name": entry.library.name,
+                        "paths": entry.paths,
+                        "created_at": entry.library.created_at,
+                        "collection_type": entry.library.collection_type,
                     })
                 })
                 .collect();
             axum::Json(json!({ "items": items })).into_response()
         }
-        (Err(e), _) | (_, Err(e)) => {
+        Err(e) => {
             tracing::error!(error = %e, "list_libraries failed");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
@@ -132,7 +95,7 @@ pub(super) async fn create_library(
         return (StatusCode::BAD_REQUEST, "name 和至少一个 path 不能为空").into_response();
     }
     if let Some(ct) = &body.collection_type
-        && !emrs_infra::stores::is_valid_collection_type(ct)
+        && !library_store::is_valid_collection_type(ct)
     {
         return (
             StatusCode::BAD_REQUEST,
@@ -182,27 +145,15 @@ pub(super) async fn create_library(
 
 /// GET /admin/libraries/{id}：查单个库（含全部挂载点 paths）。
 pub(super) async fn get_library(State(st): State<AppState>, Path(id): Path<i64>) -> Response {
-    let row = sqlx::query_as::<_, (i64, String, String, String)>(
-        "SELECT id, name, created_at, collection_type FROM library WHERE id = ? LIMIT 1",
-    )
-    .bind(id)
-    .fetch_optional(st.db.pool())
-    .await;
-
-    match row {
-        Ok(Some((lid, name, created_at, collection_type))) => {
-            let paths = fetch_library_paths(st.db.pool(), lid)
-                .await
-                .unwrap_or_default();
-            axum::Json(json!({
-                "id": lid,
-                "name": name,
-                "paths": paths,
-                "created_at": created_at,
-                "collection_type": collection_type,
-            }))
-            .into_response()
-        }
+    match library_store::get_library_with_paths(&st.db, id).await {
+        Ok(Some(entry)) => axum::Json(json!({
+            "id": entry.library.id,
+            "name": entry.library.name,
+            "paths": entry.paths,
+            "created_at": entry.library.created_at,
+            "collection_type": entry.library.collection_type,
+        }))
+        .into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => {
             tracing::error!(error = %e, "get_library failed");
@@ -222,7 +173,7 @@ pub(super) async fn update_library(
         return (StatusCode::BAD_REQUEST, "name 不能为空").into_response();
     }
     if let Some(ct) = &body.collection_type
-        && !emrs_infra::stores::is_valid_collection_type(ct)
+        && !library_store::is_valid_collection_type(ct)
     {
         return (
             StatusCode::BAD_REQUEST,
@@ -263,79 +214,7 @@ pub(super) async fn update_library(
 /// 级联清理（事务内）：external_subtitle → media_source → item 关联表/图片/
 /// 用户进度 → item → library_path → scan_job → library。
 pub(super) async fn delete_library(State(st): State<AppState>, Path(id): Path<i64>) -> Response {
-    let delete = async {
-        let mut tx = st.db.pool().begin().await?;
-        sqlx::query(
-            "DELETE FROM external_subtitle WHERE media_source_id IN \
-             (SELECT id FROM media_source WHERE item_id IN (SELECT id FROM item WHERE library_id = ?))",
-        )
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "DELETE FROM media_source WHERE item_id IN (SELECT id FROM item WHERE library_id = ?)",
-        )
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "DELETE FROM item_genre WHERE item_id IN (SELECT id FROM item WHERE library_id = ?)",
-        )
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "DELETE FROM item_people WHERE item_id IN (SELECT id FROM item WHERE library_id = ?)",
-        )
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "DELETE FROM item_studio WHERE item_id IN (SELECT id FROM item WHERE library_id = ?)",
-        )
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "DELETE FROM item_tag WHERE item_id IN (SELECT id FROM item WHERE library_id = ?)",
-        )
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "DELETE FROM item_image WHERE parent_type = 'item' AND parent_id IN \
-             (SELECT id FROM item WHERE library_id = ?)",
-        )
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "DELETE FROM user_item_data WHERE item_id IN (SELECT id FROM item WHERE library_id = ?)",
-        )
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query("DELETE FROM item WHERE library_id = ?")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM library_path WHERE library_id = ?")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM scan_job WHERE library_id = ?")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        let res = sqlx::query("DELETE FROM library WHERE id = ?")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        anyhow::Ok(res.rows_affected() > 0)
-    };
-
-    match delete.await {
+    match library_store::delete_library(&st.db, id).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => {
@@ -383,35 +262,26 @@ fn tree_node(
 /// - `parent_id` → 按父类型下钻：series→season 列表；season→episode 列表（批取首源路径）；
 ///   movie/episode/不存在 → 空。
 ///
-/// 方言安全：`?` 占位符、不用 `||` 拼接、`is_virtual` 按 i64 读再转 bool。
+/// 方言安全：SQL 统一在 [`library_store::tree`] 使用 `?` 占位符，不用 `||` 拼接、
+/// `is_virtual` 按 i64 读再转 bool；这里只做节点 DTO 映射。
 pub(super) async fn list_tree_children(
     State(st): State<AppState>,
     Query(q): Query<TreeChildrenQuery>,
 ) -> Response {
-    let pool = st.db.pool();
-
     // 分支 1：库顶层 movie/series。
     if let Some(lib) = q.library_id {
-        let rows = sqlx::query_as::<_, (i64, String, String)>(
-            "SELECT id, title, type FROM item \
-             WHERE library_id = ? AND type IN ('movie','series') ORDER BY title",
-        )
-        .bind(lib)
-        .fetch_all(pool)
-        .await;
-        return match rows {
-            Ok(list) => {
-                let items: Vec<Value> = list
-                    .into_iter()
-                    .map(|(id, title, ty)| tree_node(id, title, &ty, None, None, false, None))
-                    .collect();
-                axum::Json(json!({ "items": items })).into_response()
-            }
+        let rows = match library_store::tree::list_root_items(&st.db, lib).await {
+            Ok(rows) => rows,
             Err(e) => {
                 tracing::error!(error = %e, "list_tree_children(library) failed");
-                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
         };
+        let items: Vec<Value> = rows
+            .into_iter()
+            .map(|row| tree_node(row.id, row.title, &row.item_type, None, None, false, None))
+            .collect();
+        return axum::Json(json!({ "items": items })).into_response();
     }
 
     // 分支 2：按父条目下钻。
@@ -422,11 +292,7 @@ pub(super) async fn list_tree_children(
         )
             .into_response();
     };
-    let parent_type = sqlx::query_scalar::<_, String>("SELECT type FROM item WHERE id = ? LIMIT 1")
-        .bind(parent)
-        .fetch_optional(pool)
-        .await;
-    let parent_type = match parent_type {
+    let parent_type = match library_store::tree::parent_item_type(&st.db, parent).await {
         Ok(Some(t)) => t,
         Ok(None) => return axum::Json(json!({ "items": [] })).into_response(),
         Err(e) => {
@@ -437,46 +303,31 @@ pub(super) async fn list_tree_children(
 
     match parent_type.as_str() {
         "series" => {
-            let rows = sqlx::query_as::<_, (i64, String, Option<i64>, i64)>(
-                "SELECT id, title, season_number, is_virtual FROM item \
-                 WHERE parent_id = ? AND type = 'season' ORDER BY season_number, id",
-            )
-            .bind(parent)
-            .fetch_all(pool)
-            .await;
-            match rows {
-                Ok(list) => {
-                    let items: Vec<Value> = list
-                        .into_iter()
-                        .map(|(id, title, season_number, is_virtual)| {
-                            tree_node(
-                                id,
-                                title,
-                                "season",
-                                season_number,
-                                None,
-                                is_virtual == 1,
-                                None,
-                            )
-                        })
-                        .collect();
-                    axum::Json(json!({ "items": items })).into_response()
-                }
+            let rows = match library_store::tree::list_seasons(&st.db, parent).await {
+                Ok(rows) => rows,
                 Err(e) => {
                     tracing::error!(error = %e, "list_tree_children(seasons) failed");
-                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                 }
-            }
+            };
+            let items: Vec<Value> = rows
+                .into_iter()
+                .map(|row| {
+                    tree_node(
+                        row.id,
+                        row.title,
+                        "season",
+                        row.season_number,
+                        None,
+                        row.is_virtual == 1,
+                        None,
+                    )
+                })
+                .collect();
+            axum::Json(json!({ "items": items })).into_response()
         }
         "season" => {
-            let rows = sqlx::query_as::<_, (i64, String, Option<i64>, i64)>(
-                "SELECT id, title, episode_number, is_virtual FROM item \
-                 WHERE parent_id = ? AND type = 'episode' ORDER BY episode_number, id",
-            )
-            .bind(parent)
-            .fetch_all(pool)
-            .await;
-            let list = match rows {
+            let list = match library_store::tree::list_episodes(&st.db, parent).await {
                 Ok(l) => l,
                 Err(e) => {
                     tracing::error!(error = %e, "list_tree_children(episodes) failed");
@@ -484,8 +335,8 @@ pub(super) async fn list_tree_children(
                 }
             };
             // 单表 IN 批取各集首源（id 最小）路径，避免 N+1。
-            let ep_ids: Vec<i64> = list.iter().map(|(id, _, _, _)| *id).collect();
-            let media_map = match fetch_episode_media(pool, &ep_ids).await {
+            let ep_ids: Vec<i64> = list.iter().map(|row| row.id).collect();
+            let media_map = match library_store::tree::first_media_by_items(&st.db, &ep_ids).await {
                 Ok(m) => m,
                 Err(e) => {
                     tracing::error!(error = %e, "list_tree_children(episode media) failed");
@@ -494,17 +345,21 @@ pub(super) async fn list_tree_children(
             };
             let items: Vec<Value> = list
                 .into_iter()
-                .map(|(id, title, episode_number, is_virtual)| {
-                    let media = media_map.get(&id).map(|(name, path_type, path_url)| {
-                        json!({ "name": name, "path_type": path_type, "path_url": path_url })
+                .map(|row| {
+                    let media = media_map.get(&row.id).map(|media| {
+                        json!({
+                            "name": &media.name,
+                            "path_type": &media.path_type,
+                            "path_url": &media.path_url,
+                        })
                     });
                     tree_node(
-                        id,
-                        title,
+                        row.id,
+                        row.title,
                         "episode",
                         None,
-                        episode_number,
-                        is_virtual == 1,
+                        row.episode_number,
+                        row.is_virtual == 1,
                         media,
                     )
                 })
@@ -514,42 +369,6 @@ pub(super) async fn list_tree_children(
         // movie / episode 无 item 子级。
         _ => axum::Json(json!({ "items": [] })).into_response(),
     }
-}
-
-/// 批取一批 episode 的首个 `media_source`（同 item 下 id 最小者）的展示字段。
-/// 返回 `item_id → (name, path_type, path_url)`。`path_type` 复刻协议归一
-/// （file→local / strm→strm / webdavs→webdav）；`path_url` = `COALESCE(path, remote_path)`。
-async fn fetch_episode_media(
-    pool: &sqlx::AnyPool,
-    item_ids: &[i64],
-) -> Result<
-    std::collections::HashMap<i64, (Option<String>, Option<String>, Option<String>)>,
-    sqlx::Error,
-> {
-    let mut out = std::collections::HashMap::new();
-    if item_ids.is_empty() {
-        return Ok(out);
-    }
-    let placeholders = std::iter::repeat_n("?", item_ids.len())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!(
-        "SELECT item_id, name, \
-                CASE protocol WHEN 'file' THEN 'local' WHEN 'strm' THEN 'strm' \
-                              WHEN 'webdavs' THEN 'webdav' ELSE protocol END AS path_type, \
-                COALESCE(path, remote_path) AS path_url \
-         FROM media_source WHERE item_id IN ({placeholders}) ORDER BY item_id, id"
-    );
-    let mut q = sqlx::query_as::<_, (i64, Option<String>, Option<String>, Option<String>)>(&sql);
-    for id in item_ids {
-        q = q.bind(id);
-    }
-    let rows = q.fetch_all(pool).await?;
-    for (item_id, name, path_type, path_url) in rows {
-        // 已按 item_id, id 升序，保留首源（id 最小）。
-        out.entry(item_id).or_insert((name, path_type, path_url));
-    }
-    Ok(out)
 }
 
 #[derive(Deserialize, Default)]
@@ -564,25 +383,17 @@ pub(super) async fn list_items_by_scrape_status(
     Query(q): Query<ItemsByStatusQuery>,
 ) -> Response {
     let status = q.scrape_status.as_deref().unwrap_or("pending");
-    let rows = sqlx::query_as::<_, (i64, String, String, Option<String>, Option<String>)>(
-        "SELECT id, title, type, scrape_status, tmdb_id FROM item \
-         WHERE scrape_status = ? ORDER BY id LIMIT 200",
-    )
-    .bind(status)
-    .fetch_all(st.db.pool())
-    .await;
-
-    match rows {
+    match scrape_store::list_items_by_status(&st.db, status).await {
         Ok(list) => {
             let items: Vec<Value> = list
                 .into_iter()
-                .map(|(id, title, item_type, scrape_status, tmdb_id)| {
+                .map(|row| {
                     json!({
-                        "id": id,
-                        "title": title,
-                        "type": item_type,
-                        "scrape_status": scrape_status,
-                        "tmdb_id": tmdb_id,
+                        "id": row.id,
+                        "title": row.title,
+                        "type": row.item_type,
+                        "scrape_status": row.scrape_status,
+                        "tmdb_id": row.tmdb_id,
                     })
                 })
                 .collect();

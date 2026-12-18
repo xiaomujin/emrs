@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use emrs_core::config::StorageConfig;
+use emrs_core::query::{ItemQuery, ItemType};
 use emrs_infra::db::Db;
 use emrs_infra::scanner::Scanner;
-use emrs_infra::stores::ItemsStore;
+use emrs_infra::stores::{item_store, media_store};
 
 /// 测试用户 id。
 const USER: i64 = 1;
@@ -71,16 +72,30 @@ async fn same_title_year_in_different_directories_stay_separate() {
     write_file(&library.join("Movies B/Recap (2020).mkv"), b"b");
     scan(&db, &library).await;
 
-    let list = ItemsStore::list_movies(&db, USER, 50, 0).await.unwrap();
+    let list = item_store::query_items(
+        &db,
+        &ItemQuery {
+            user_id: USER,
+            item_types: vec![ItemType::Movie],
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(list.total, 2, "不同目录的同名同年份电影不得合并");
     for movie in &list.items {
         assert_eq!(movie.production_year, Some(2020));
-        let sources = ItemsStore::list_media_sources(&db, movie.id).await.unwrap();
+        let sources = media_store::list_media_sources(&db, movie.id)
+            .await
+            .unwrap();
         assert_eq!(sources.len(), 1, "每部电影应只有自己目录下的一个来源");
     }
     let mut all_names: Vec<String> = Vec::new();
     for movie in &list.items {
-        let sources = ItemsStore::list_media_sources(&db, movie.id).await.unwrap();
+        let sources = media_store::list_media_sources(&db, movie.id)
+            .await
+            .unwrap();
         all_names.extend(source_names(&sources));
     }
     all_names.sort();
@@ -105,10 +120,22 @@ async fn same_provider_reuses_movie_across_directories() {
     );
     scan(&db, &library).await;
 
-    let list = ItemsStore::list_movies(&db, USER, 50, 0).await.unwrap();
+    let list = item_store::query_items(
+        &db,
+        &ItemQuery {
+            user_id: USER,
+            item_types: vec![ItemType::Movie],
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(list.total, 1, "同库同 TMDB 的两份文件应共用一个电影条目");
     let movie_id = list.items[0].id;
-    let sources = ItemsStore::list_media_sources(&db, movie_id).await.unwrap();
+    let sources = media_store::list_media_sources(&db, movie_id)
+        .await
+        .unwrap();
     assert_eq!(sources.len(), 2, "两个来源都应追加保留");
     let uuid_set: std::collections::BTreeSet<&str> =
         sources.iter().filter_map(|s| s.uuid.as_deref()).collect();
@@ -139,10 +166,22 @@ async fn same_playback_target_keeps_distinct_origins() {
     );
     scan(&db, &library).await;
 
-    let list = ItemsStore::list_movies(&db, USER, 50, 0).await.unwrap();
+    let list = item_store::query_items(
+        &db,
+        &ItemQuery {
+            user_id: USER,
+            item_types: vec![ItemType::Movie],
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(list.total, 1, "同 Provider 的两个 STRM 应归为一部电影");
     let movie_id = list.items[0].id;
-    let first = ItemsStore::list_media_sources(&db, movie_id).await.unwrap();
+    let first = media_store::list_media_sources(&db, movie_id)
+        .await
+        .unwrap();
     assert_eq!(
         first.len(),
         2,
@@ -161,7 +200,9 @@ async fn same_playback_target_keeps_distinct_origins() {
     }
 
     scan(&db, &library).await;
-    let after = ItemsStore::list_media_sources(&db, movie_id).await.unwrap();
+    let after = media_store::list_media_sources(&db, movie_id)
+        .await
+        .unwrap();
     assert_eq!(after.len(), 2, "重扫不得把同目标的另一个来源覆盖掉");
     let uuids_after: std::collections::BTreeSet<String> =
         after.iter().filter_map(|s| s.uuid.clone()).collect();
@@ -175,20 +216,40 @@ async fn parent_movie_stays_separate_from_same_title_in_subdirectory() {
     write_file(&library.join("Archive/Recap (2020).mkv"), b"sub");
     scan(&db, &library).await;
     assert_eq!(
-        ItemsStore::list_movies(&db, USER, 50, 0)
-            .await
-            .unwrap()
-            .total,
+        item_store::query_items(
+            &db,
+            &ItemQuery {
+                user_id: USER,
+                item_types: vec![ItemType::Movie],
+                limit: 50,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .total,
         1
     );
 
     write_file(&library.join("Recap (2020).mkv"), b"root");
     scan(&db, &library).await;
-    let list = ItemsStore::list_movies(&db, USER, 50, 0).await.unwrap();
+    let list = item_store::query_items(
+        &db,
+        &ItemQuery {
+            user_id: USER,
+            item_types: vec![ItemType::Movie],
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(list.total, 2, "父目录的新片不得复用子目录同名影片的条目");
     let mut paths = Vec::new();
     for movie in &list.items {
-        let sources = ItemsStore::list_media_sources(&db, movie.id).await.unwrap();
+        let sources = media_store::list_media_sources(&db, movie.id)
+            .await
+            .unwrap();
         assert_eq!(sources.len(), 1, "两部电影应各有一个来源");
         paths.push(sources[0].path_url.clone().unwrap_or_default());
     }
@@ -212,10 +273,22 @@ async fn same_dir_conflicting_tmdb_ids_stay_separate() {
     write_file(&movies.join("Conflict (2020) [tmdb=700002].mkv"), b"two");
     scan(&db, &library).await;
 
-    let list = ItemsStore::list_movies(&db, USER, 50, 0).await.unwrap();
+    let list = item_store::query_items(
+        &db,
+        &ItemQuery {
+            user_id: USER,
+            item_types: vec![ItemType::Movie],
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(list.total, 2, "显式不同 TMDB 的同名同年份电影不得合并");
     for movie in &list.items {
-        let sources = ItemsStore::list_media_sources(&db, movie.id).await.unwrap();
+        let sources = media_store::list_media_sources(&db, movie.id)
+            .await
+            .unwrap();
         assert_eq!(sources.len(), 1, "冲突的每个 TMDB 应各自一条电影");
     }
 
@@ -224,12 +297,22 @@ async fn same_dir_conflicting_tmdb_ids_stay_separate() {
         b"three",
     );
     scan(&db, &library).await;
-    let after = ItemsStore::list_movies(&db, USER, 50, 0).await.unwrap();
+    let after = item_store::query_items(
+        &db,
+        &ItemQuery {
+            user_id: USER,
+            item_types: vec![ItemType::Movie],
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(after.total, 2, "provider 一致后只能复用对应条目");
     let mut counts = Vec::new();
     for movie in &after.items {
         counts.push(
-            ItemsStore::list_media_sources(&db, movie.id)
+            media_store::list_media_sources(&db, movie.id)
                 .await
                 .unwrap()
                 .len(),
@@ -253,10 +336,18 @@ async fn unknown_year_does_not_bypass_tmdb_conflict() {
     scan(&db, &library).await;
 
     assert_eq!(
-        ItemsStore::list_movies(&db, USER, 50, 0)
-            .await
-            .unwrap()
-            .total,
+        item_store::query_items(
+            &db,
+            &ItemQuery {
+                user_id: USER,
+                item_types: vec![ItemType::Movie],
+                limit: 50,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .total,
         2,
         "未知年份下不同 TMDB 仍必须分开"
     );
@@ -271,10 +362,22 @@ async fn part_suffixes_are_not_stripped_as_extensions() {
     write_file(&movies.join("Film.Part2.mkv"), b"two");
     scan(&db, &library).await;
 
-    let list = ItemsStore::list_movies(&db, USER, 50, 0).await.unwrap();
+    let list = item_store::query_items(
+        &db,
+        &ItemQuery {
+            user_id: USER,
+            item_types: vec![ItemType::Movie],
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(list.total, 2, "Film.Part1 与 Film.Part2 是两部不同影片");
     for movie in &list.items {
-        let sources = ItemsStore::list_media_sources(&db, movie.id).await.unwrap();
+        let sources = media_store::list_media_sources(&db, movie.id)
+            .await
+            .unwrap();
         assert_eq!(sources.len(), 1);
     }
 }
@@ -288,9 +391,19 @@ async fn directors_cut_and_plain_version_still_share_movie() {
     write_file(&movies.join("Feature (2022).mkv"), b"plain");
     scan(&db, &library).await;
 
-    let list = ItemsStore::list_movies(&db, USER, 50, 0).await.unwrap();
+    let list = item_store::query_items(
+        &db,
+        &ItemQuery {
+            user_id: USER,
+            item_types: vec![ItemType::Movie],
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(list.total, 1, "导演剪辑版与普通版应归为同一部电影");
-    let sources = ItemsStore::list_media_sources(&db, list.items[0].id)
+    let sources = media_store::list_media_sources(&db, list.items[0].id)
         .await
         .unwrap();
     assert_eq!(sources.len(), 2, "两个版本都应保留");

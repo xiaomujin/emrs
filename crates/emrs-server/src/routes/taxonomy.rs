@@ -15,7 +15,7 @@ use crate::emby::{
 };
 use crate::routes::params::{PaginationQuery, library_parent_filter};
 use crate::state::AppState;
-use emrs_infra::stores::ItemsStore;
+use emrs_infra::stores::taxonomy_store;
 
 /// 认证组：分类聚合端点 + Items/Counts。
 pub fn authenticated() -> Router<AppState> {
@@ -46,7 +46,7 @@ async fn list_genres(State(st): State<AppState>, Query(q): Query<PaginationQuery
     let Some(library_id) = library_parent_filter(q.parent_id.as_deref()) else {
         return empty_taxonomy_response();
     };
-    match ItemsStore::list_genres(&st.db, library_id, limit, start).await {
+    match taxonomy_store::list_genres(&st.db, library_id, limit, start).await {
         Ok(result) => {
             let items: Vec<NameIdTypeDto> = result
                 .items
@@ -79,7 +79,7 @@ async fn list_persons(State(st): State<AppState>, Query(q): Query<PaginationQuer
     let Some(library_id) = library_parent_filter(q.parent_id.as_deref()) else {
         return empty_taxonomy_response();
     };
-    match ItemsStore::list_persons(&st.db, library_id, limit, start).await {
+    match taxonomy_store::list_persons(&st.db, library_id, limit, start).await {
         Ok(result) => {
             let items: Vec<NameIdTypeDto> = result
                 .items
@@ -107,7 +107,7 @@ async fn list_persons(State(st): State<AppState>, Query(q): Query<PaginationQuer
 
 /// /Tags 端点：从 `tag` 规范表返回（刮削时 TMDB keywords 写入）。
 async fn list_tags(State(st): State<AppState>) -> Response {
-    match ItemsStore::list_tags(&st.db).await {
+    match taxonomy_store::list_tags(&st.db).await {
         Ok(tags) => {
             let items: Vec<TagDto> = tags
                 .iter()
@@ -137,7 +137,7 @@ async fn list_studios(State(st): State<AppState>, Query(q): Query<PaginationQuer
     let Some(library_id) = library_parent_filter(q.parent_id.as_deref()) else {
         return empty_taxonomy_response();
     };
-    match ItemsStore::list_studios(&st.db, library_id, limit, start).await {
+    match taxonomy_store::list_studios(&st.db, library_id, limit, start).await {
         Ok(r) => {
             let items: Vec<NameIdTypeDto> = r
                 .items
@@ -170,7 +170,7 @@ async fn list_years(State(st): State<AppState>, Query(q): Query<PaginationQuery>
     let Some(library_id) = library_parent_filter(q.parent_id.as_deref()) else {
         return empty_taxonomy_response();
     };
-    match ItemsStore::list_years(&st.db, library_id, limit, start).await {
+    match taxonomy_store::list_years(&st.db, library_id, limit, start).await {
         Ok(result) => {
             let items: Vec<NameIdTypeDto> = result
                 .items
@@ -206,7 +206,7 @@ async fn list_official_ratings(
     let Some(library_id) = library_parent_filter(q.parent_id.as_deref()) else {
         return empty_taxonomy_response();
     };
-    match ItemsStore::list_official_ratings(&st.db, library_id, limit, start).await {
+    match taxonomy_store::list_official_ratings(&st.db, library_id, limit, start).await {
         Ok(result) => {
             let items: Vec<NameIdTypeDto> = result
                 .items
@@ -234,7 +234,7 @@ async fn list_official_ratings(
 
 /// GET /Items/Counts：Movie/Series/Episode 计数。
 async fn items_counts(State(st): State<AppState>) -> Response {
-    match ItemsStore::item_counts(&st.db).await {
+    match taxonomy_store::item_counts(&st.db).await {
         Ok(c) => axum::Json(crate::emby::ItemsCounts {
             movie_count: c.movies,
             series_count: c.series,

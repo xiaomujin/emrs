@@ -402,6 +402,83 @@ async fn scan_links_real_items_taxonomy_and_people_behind_trigger_rows() {
     );
 }
 
+/// 新建电影与首个媒体源原子写入：SQLite 触发器让首源 INSERT 失败时，整部新电影
+/// 一并回滚且不留下无来源条目；已有电影、来源及其 uuid 不受影响。
+#[tokio::test]
+async fn scan_new_movie_rolls_back_when_first_source_insert_fails() {
+    let root = tempfile::tempdir().unwrap();
+    let lib_dir = root.path().join("library");
+    write(&lib_dir.join("Stable Movie (2023).mkv"), b"existing");
+    let db = Arc::new(setup().await);
+    let stats = Scanner::new(db.clone(), String::new())
+        .scan_path(&lib_dir)
+        .await
+        .unwrap();
+    assert_eq!(stats.errors, 0, "先建立一部已有来源的正常电影");
+    let (stable_id, stable_source_id, stable_uuid): (i64, i64, String) = sqlx::query_as(
+        "SELECT i.id, ms.id, ms.uuid FROM item i JOIN media_source ms ON ms.item_id = i.id \
+         WHERE i.type = 'movie' AND i.title = 'Stable Movie'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+
+    write(&lib_dir.join("Broken Import (2024).mkv"), b"broken");
+    exec(
+        &db,
+        "CREATE TRIGGER fail_first_source BEFORE INSERT ON media_source \
+         WHEN NEW.name = 'Broken Import (2024).mkv' \
+         BEGIN SELECT RAISE(ABORT, 'source boom'); END",
+    )
+    .await;
+
+    let stats = Scanner::new(db.clone(), String::new())
+        .scan_path(&lib_dir)
+        .await
+        .unwrap();
+    assert_eq!(stats.errors, 1, "首源插入失败应计为单文件错误");
+    assert_eq!(
+        value(
+            &db,
+            "SELECT COUNT(*) FROM item WHERE type = 'movie' AND title = 'Broken Import'"
+        )
+        .await,
+        0,
+        "媒体源插入失败必须回滚同一事务内插入的新电影"
+    );
+    assert_eq!(
+        value(
+            &db,
+            "SELECT COUNT(*) FROM media_source WHERE name = 'Broken Import (2024).mkv'"
+        )
+        .await,
+        0,
+        "触发器应阻止失败来源落库"
+    );
+    assert_eq!(
+        value(
+            &db,
+            "SELECT COUNT(*) FROM item i WHERE i.type = 'movie' \
+             AND NOT EXISTS (SELECT 1 FROM media_source ms WHERE ms.item_id = i.id)"
+        )
+        .await,
+        0,
+        "扫描失败后不得留下无来源电影"
+    );
+    let stable_after: (i64, i64, String) = sqlx::query_as(
+        "SELECT i.id, ms.id, ms.uuid FROM item i JOIN media_source ms ON ms.item_id = i.id \
+         WHERE i.type = 'movie' AND i.title = 'Stable Movie'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        stable_after,
+        (stable_id, stable_source_id, stable_uuid),
+        "失败回滚不得借用删除已有条目或来源作为补偿"
+    );
+}
+
 /// 真实扫描遇到 people 插入失败（BEFORE INSERT ABORT）：
 /// 表里已有无关人物时也不得把演员关联到它，且不得新增人物行。
 #[tokio::test]

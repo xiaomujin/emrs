@@ -14,7 +14,7 @@ use emrs_core::config::Config;
 use emrs_core::query::{ItemQuery, ItemType};
 use emrs_infra::cache::MemoryCache;
 use emrs_infra::db::Db;
-use emrs_infra::stores::ItemsStore;
+use emrs_infra::stores::item_store;
 use emrs_server::{AppState, router};
 use emrs_service::importer::Importer;
 
@@ -1629,7 +1629,7 @@ async fn items_query_intersects_filters_and_rejects_invalid_ids() {
         ids: vec![f.episode],
         ..Default::default()
     };
-    let result = ItemsStore::query_items(&state.db, &query).await.unwrap();
+    let result = item_store::query_items(&state.db, &query).await.unwrap();
     let row = &result.items[0];
     let chain = (row.series_id, row.series_name.as_deref(), row.file_second);
     assert_eq!(chain, (Some(f.series), Some("Test Show"), Some(1430)));
@@ -1716,13 +1716,31 @@ async fn items_query_intersects_filters_and_rejects_invalid_ids() {
         "lib_a 应含 3 部电影"
     );
     let db = &state.db;
-    let movies = ItemsStore::list_movies_by_library(db, 1, Some(f.lib_a), 50, 0)
-        .await
-        .unwrap();
+    let movies = item_store::query_items(
+        db,
+        &ItemQuery {
+            user_id: 1,
+            item_types: vec![ItemType::Movie],
+            library_id: Some(f.lib_a),
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!((movies.total, movies.items.len()), (3, 3));
-    let series_list = ItemsStore::list_series_by_library(db, 1, Some(f.lib_a), 50, 0)
-        .await
-        .unwrap();
+    let series_list = item_store::query_items(
+        db,
+        &ItemQuery {
+            user_id: 1,
+            item_types: vec![ItemType::Series],
+            library_id: Some(f.lib_a),
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!((series_list.total, series_list.items.len()), (1, 1));
 
     let _ = std::fs::remove_dir_all(std::path::Path::new(&lib).parent().unwrap());

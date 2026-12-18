@@ -12,6 +12,8 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 
+use emrs_infra::stores::image_store;
+
 use crate::emby::IdKind;
 use crate::state::AppState;
 
@@ -64,18 +66,17 @@ pub(crate) struct ResizeQuery {
     tag: Option<String>,
 }
 
-/// 从 `tag=img-{id}` 解析图片行 id，直接查 `item_image.path_url`。
+/// 从 `tag=img-{id}` 解析图片行 id，经 `image_store` 直查 `item_image.path_url`。
+///
+/// 查询失败或 URL 为空都按未命中处理（沿用端点 404 语义）。
 async fn resolve_by_tag(st: &AppState, tag: Option<&str>) -> Option<String> {
     let tag = tag?;
     let Some((IdKind::Image, img_id)) = crate::emby::parse_id(tag) else {
         return None;
     };
-    sqlx::query_scalar::<_, Option<String>>("SELECT path_url FROM item_image WHERE id = ?")
-        .bind(img_id)
-        .fetch_optional(st.db.pool())
+    image_store::get_image_url_by_id(&st.db, img_id)
         .await
         .ok()
-        .flatten()
         .flatten()
         .filter(|u| !u.is_empty())
 }

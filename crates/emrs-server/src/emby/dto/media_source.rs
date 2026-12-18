@@ -1,15 +1,18 @@
 //! MediaSource / MediaStream 成型：MediaSourceRow + ffprobe 流信息 → Emby JSON。
 //!
 //! 需要 DB 的媒体源成型（`attach_media_sources` 在 `item` 模块，此处提供
-//! [`media_sources_json`]、多源组装 [`media_sources_json_all`] 与流成型辅助）；
+//! [`media_sources_json`]、多源组装 [`media_sources_json_all`]、外挂字幕批取与流成型辅助）；
 //! `DirectStreamUrl` 恒为签名短票据 `/s/{ticket}`。
+
+use std::collections::HashMap;
 
 use serde::Serialize;
 
 use emby_proto::{RequiredHttpHeaders, item_id};
 use emrs_core::playback::ticket::{TicketClaims, issue_ticket};
 use emrs_infra::db::Db;
-use emrs_infra::stores::{MediaSourceRow, StreamInfo};
+use emrs_infra::stores::MediaSourceRow;
+use emrs_infra::stores::media_store::{self, ExternalSubtitleRow, StreamInfo};
 
 /// Emby `MediaStreams` 元素（扁平化：Video/Audio/Subtitle 变体字段一律 `Option`+skip，
 /// 仅本类型设置的字段出现）。
@@ -225,18 +228,102 @@ fn issue_playback_ticket(
     issue_ticket(&claims, key.as_bytes())
 }
 
-/// MediaSourceRow → Emby MediaSource JSON。
+/// 单源 MediaSource JSON：读取该源外挂字幕并组装为单个 `MediaSourceDto`。
+///
 /// `DirectStreamUrl` 恒为签名短票据 `/s/{ticket}`，
 /// 客户端直连播放无需再带 token；票据过期即失效。
 /// 未配置签名密钥时返回错误（不降级为 `/Videos/` 直链）。
 /// `is_first`：多版本时第一个为 `Default`，其余为 `Grouping`（对齐官方）。
+///
+/// # Errors
+///
+/// 播放票据签发失败（含未配置签名密钥）时返回错误。
 pub async fn media_sources_json(
     db: &Db,
     signing_key: Option<&str>,
     user_id: i64,
     media: &MediaSourceRow,
     is_first: bool,
+) -> anyhow::Result<MediaSourceDto> {
+    let grouped = match media.media_id {
+        Some(id) => load_external_subtitles(db, &[id]).await,
+        None => HashMap::new(),
+    };
+    let subtitles = subtitles_for(&grouped, media.media_id);
+    build_media_source_json(signing_key, user_id, media, subtitles, is_first)
+}
+
+/// 一次批取全部来源的外挂字幕，再按各源 id 取值成型（`media_source.id` 稳定顺序）。
+///
+/// 全列表首源为 `Default`，其余为 `Grouping`；空切片返回空列表。
+/// item 详情与 PlaybackInfo 共用本函数，保证两处的来源集合、顺序、默认版本与
+/// 每个来源的字幕集合一致。
+///
+/// # Errors
+///
+/// 任一来源的播放票据签发失败时返回错误。
+pub async fn media_sources_json_all(
+    db: &Db,
+    signing_key: Option<&str>,
+    user_id: i64,
+    sources: &[MediaSourceRow],
 ) -> anyhow::Result<Vec<MediaSourceDto>> {
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let media_ids: Vec<i64> = sources.iter().filter_map(|media| media.media_id).collect();
+    let grouped = load_external_subtitles(db, &media_ids).await;
+    let mut out = Vec::with_capacity(sources.len());
+    for (index, media) in sources.iter().enumerate() {
+        let subtitles = subtitles_for(&grouped, media.media_id);
+        out.push(build_media_source_json(
+            signing_key,
+            user_id,
+            media,
+            subtitles,
+            index == 0,
+        )?);
+    }
+    Ok(out)
+}
+
+/// 批量读取外部字幕；查询失败时记警告并按无字幕继续（沿用旧逐源查询的容错语义）。
+async fn load_external_subtitles(
+    db: &Db,
+    media_ids: &[i64],
+) -> HashMap<i64, Vec<ExternalSubtitleRow>> {
+    match media_store::list_external_subtitles(db, media_ids).await {
+        Ok(grouped) => grouped,
+        Err(e) => {
+            tracing::warn!(error = %e, "外部字幕查询失败，跳过外部字幕");
+            HashMap::new()
+        }
+    }
+}
+
+/// 从按来源 id 索引的批取结果中取某源的字幕切片；无来源 id 或无字幕时为空。
+fn subtitles_for(
+    grouped: &HashMap<i64, Vec<ExternalSubtitleRow>>,
+    media_id: Option<i64>,
+) -> &[ExternalSubtitleRow] {
+    media_id
+        .and_then(|id| grouped.get(&id))
+        .map_or(&[], Vec::as_slice)
+}
+
+/// 单个来源 → Emby MediaSource DTO（该源外部字幕已由调用方批取）。
+///
+/// `DirectStreamUrl` 恒为签名短票据 `/s/{ticket}`，客户端直连播放无需再带 token；
+/// 票据按时长伸缩（≥6h）且仅限本 uuid 播放，过期即失效。
+/// 未配置签名密钥时返回错误（不降级为 `/Videos/` 直链）。
+/// `is_first`：多版本首源 `Default`，其余 `Grouping`（对齐官方）。
+fn build_media_source_json(
+    signing_key: Option<&str>,
+    user_id: i64,
+    media: &MediaSourceRow,
+    subtitles: &[ExternalSubtitleRow],
+    is_first: bool,
+) -> anyhow::Result<MediaSourceDto> {
     let uuid = media.uuid.as_deref().unwrap_or("");
     let name = media.name.as_deref().unwrap_or("Stream");
     let container = media.file_container.as_deref().unwrap_or("mp4");
@@ -248,8 +335,8 @@ pub async fn media_sources_json(
         issue_playback_ticket(signing_key, user_id, uuid, media.file_second)?
     );
 
-    // 流信息（ffprobe 解析，扫描时写入 media_source.metadata；外部字幕从 external_subtitle 表合并）
-    let mut streams = media_streams_json(db, media).await;
+    // 流信息（ffprobe 解析，扫描时写入 media_source.metadata；外部字幕由调用方批取合并）
+    let mut streams = media_streams_json(media, subtitles);
     // 从流列表提取 Bitrate（首视频流）/默认音频/默认字幕索引
     let (mut bitrate, default_audio, default_subtitle) = defaults_from_streams(&streams);
     // 视频流无码率时，用文件大小/时长估算平均码率，保证 Bitrate 不为空
@@ -269,7 +356,7 @@ pub async fn media_sources_json(
         .and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(s).ok())
         .unwrap_or_default();
 
-    Ok(vec![MediaSourceDto {
+    Ok(MediaSourceDto {
         protocol: "File".into(),
         id: uuid.to_string(),
         path: media.path_url.as_deref().unwrap_or("").to_string(),
@@ -299,24 +386,7 @@ pub async fn media_sources_json(
         default_subtitle_stream_index: default_subtitle,
         item_id: item_id(media.item_id),
         chapters,
-    }])
-}
-
-/// 按 `ItemsStore::list_media_sources` 的稳定顺序（`media_source.id` 升序）组装一个 item 的
-/// 全部 MediaSources：全列表首源为 `Default`，其余为 `Grouping`；空切片返回空列表。
-///
-/// item 详情与 PlaybackInfo 共用本函数，保证两处的来源集合、顺序与默认版本标识一致。
-pub async fn media_sources_json_all(
-    db: &Db,
-    signing_key: Option<&str>,
-    user_id: i64,
-    sources: &[MediaSourceRow],
-) -> anyhow::Result<Vec<MediaSourceDto>> {
-    let mut out = Vec::with_capacity(sources.len());
-    for (index, media) in sources.iter().enumerate() {
-        out.extend(media_sources_json(db, signing_key, user_id, media, index == 0).await?);
-    }
-    Ok(out)
+    })
 }
 
 /// 从 MediaStreams JSON 提取：Bitrate（首视频流）、DefaultAudioStreamIndex（首音频流）、
@@ -355,14 +425,13 @@ fn estimate_bitrate(size: Option<i64>, seconds: Option<i64>) -> Option<i64> {
     }
 }
 
-/// 外部字幕查询返回行（display_title, codec, path, is_forced）。
-/// is_forced 以 0/1 整数承载（sqlx Any 下 bool 解码失败，见 stores/mod.rs 约定）。
-type ExternalSubtitleRow = (Option<String>, Option<String>, Option<String>, i64);
-
 /// 从 `media_source.metadata` 反序列化流信息并转换为 Emby `MediaStreams`，
-/// 再合并 `external_subtitle` 表中的外部字幕（IsExternal=true）。
-/// 无数据或解析失败时仅输出外部字幕。
-async fn media_streams_json(db: &Db, media: &MediaSourceRow) -> Vec<MediaStreamDto> {
+/// 再合并调用方批取到的该源外部字幕（IsExternal=true）。
+/// 无内嵌数据或解析失败时仅输出外部字幕。
+fn media_streams_json(
+    media: &MediaSourceRow,
+    subtitles: &[ExternalSubtitleRow],
+) -> Vec<MediaStreamDto> {
     let mut streams: Vec<MediaStreamDto> = Vec::new();
     if let Some(meta) = media.file_metadata.as_deref().filter(|s| !s.is_empty()) {
         match serde_json::from_str::<Vec<StreamInfo>>(meta) {
@@ -377,56 +446,44 @@ async fn media_streams_json(db: &Db, media: &MediaSourceRow) -> Vec<MediaStreamD
     }
 
     // 外部字幕（接在内嵌流之后，Index 顺延）
-    // 新表 external_subtitle：只存外部字幕（外挂附件）
-    if let Some(media_id) = media.media_id {
-        let rows: Vec<ExternalSubtitleRow> = match sqlx::query_as(
-            "SELECT display_title, codec, path, is_forced FROM external_subtitle \
-             WHERE media_source_id = ? ORDER BY id",
-        )
-        .bind(media_id)
-        .fetch_all(db.pool())
-        .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!(error = %e, media_id, "外部字幕查询失败，跳过外部字幕");
-                Vec::new()
-            }
-        };
-        let next_index = streams.iter().map(|s| s.index).max().unwrap_or(-1) + 1;
-        for (i, (title, codec, path_url, is_forced_raw)) in rows.into_iter().enumerate() {
-            let title = title.unwrap_or_default();
-            let codec = codec.unwrap_or_default().to_ascii_lowercase();
-            let language = external_subtitle_language(&title);
-            let index = next_index + i as i64;
-            let is_forced = is_forced_raw != 0;
-            // DeliveryUrl 用外部字幕内部序号（0 基），与 /Videos/{uuid}/Subtitles/
-            // 路由的 OFFSET 一致；Index 字段则顺延内嵌流，供客户端区分流。
-            let delivery_url = media
-                .uuid
+    // external_subtitle：只存外部字幕（外挂附件）
+    let next_index = streams.iter().map(|s| s.index).max().unwrap_or(-1) + 1;
+    for (i, row) in subtitles.iter().enumerate() {
+        let title = row.display_title.as_deref().unwrap_or_default();
+        let codec = row
+            .codec
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let language = external_subtitle_language(title);
+        let index = next_index + i as i64;
+        let is_forced = row.is_forced != 0;
+        // DeliveryUrl 用外部字幕内部序号（0 基），与 /Videos/{uuid}/Subtitles/
+        // 路由的 OFFSET 一致；Index 字段则顺延内嵌流，供客户端区分流。
+        let delivery_url = media
+            .uuid
+            .as_deref()
+            .map(|u| format!("/Videos/{u}/Subtitles/{i}"));
+        streams.push(MediaStreamDto {
+            index,
+            stream_type: "Subtitle".into(),
+            codec: subtitle_codec(&codec),
+            display_title: external_subtitle_title(title, &codec, is_forced),
+            is_forced,
+            is_external: true,
+            is_text_subtitle_stream: true,
+            supports_external_stream: true,
+            delivery_method: Some("External".into()),
+            delivery_url,
+            display_language: language
                 .as_deref()
-                .map(|u| format!("/Videos/{u}/Subtitles/{i}"));
-            streams.push(MediaStreamDto {
-                index,
-                stream_type: "Subtitle".into(),
-                codec: subtitle_codec(&codec),
-                display_title: external_subtitle_title(&title, &codec, is_forced),
-                is_forced,
-                is_external: true,
-                is_text_subtitle_stream: true,
-                supports_external_stream: true,
-                delivery_method: Some("External".into()),
-                delivery_url,
-                display_language: language
-                    .as_deref()
-                    .and_then(language_name)
-                    .map(str::to_string),
-                language,
-                title: Some(title),
-                path: Some(path_url.unwrap_or_default()),
-                ..Default::default()
-            });
-        }
+                .and_then(language_name)
+                .map(str::to_string),
+            language,
+            title: Some(title.to_string()),
+            path: Some(row.path.clone().unwrap_or_default()),
+            ..Default::default()
+        });
     }
 
     streams

@@ -10,7 +10,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use crate::stores::StreamInfo;
+use crate::stores::media_store::StreamInfo;
 
 /// 需要直扫入库存入 `media_source` 的视频扩展名白名单。
 pub const VIDEO_EXTS: &[&str] = &[

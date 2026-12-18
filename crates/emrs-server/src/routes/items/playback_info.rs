@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 
 use crate::emby::PlaybackInfoResponseDto;
 use emrs_core::auth::AuthContext;
-use emrs_infra::stores::{ItemsStore, MediaSourceRow};
+use emrs_infra::stores::{MediaSourceRow, media_store};
 
 use super::parse_id;
 use crate::state::AppState;
@@ -46,7 +46,7 @@ async fn playback_info_core(st: &AppState, ctx: AuthContext, id: String) -> Resp
         return StatusCode::NOT_FOUND.into_response();
     };
     // 多版本 PlaybackInfo：查询 item 的所有 media_source 行
-    match ItemsStore::list_media_sources(&st.db, num_id).await {
+    match media_store::list_media_sources(&st.db, num_id).await {
         Ok(sources) if !sources.is_empty() => {
             // strm 直链缺流信息 → 后台 ffprobe 回填（当前请求不阻塞，见 spawn_strm_probe）
             for media in &sources {

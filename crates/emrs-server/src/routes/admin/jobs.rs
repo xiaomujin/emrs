@@ -15,12 +15,12 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
 
-use emrs_infra::db::Db;
 use emrs_infra::probe::DEFAULT_PROBE_TIMEOUT;
 use emrs_infra::scanner::{ProbeOutcome, Scanner};
 use emrs_infra::stores::library_store::{self, ScanLibraryRow};
 use emrs_infra::stores::media_store;
 use emrs_infra::stores::scan_job_store::{self, ScanBatchState, ScanBatchStatus};
+use emrs_infra::stores::scrape_store;
 use emrs_service::importer::pipeline::PIPELINE_DISABLED_ERROR;
 
 use crate::state::AppState;
@@ -32,13 +32,17 @@ pub(super) struct ScanInput {
 }
 
 /// 查询所有库根（从 library_path 表，按 path 去重）。
-async fn library_roots(st: &AppState) -> Vec<PathBuf> {
-    let rows = sqlx::query_scalar::<_, String>("SELECT DISTINCT lp.path FROM library_path lp")
-        .fetch_all(st.db.pool())
-        .await
-        .unwrap_or_default();
-    rows.into_iter().map(PathBuf::from).collect()
+async fn library_roots(st: &AppState) -> anyhow::Result<Vec<PathBuf>> {
+    let rows = library_store::list_distinct_paths(&st.db).await?;
+    Ok(rows.into_iter().map(PathBuf::from).collect())
 }
+
+/// 流水线禁用时强制刮削任务的错误说明。
+///
+/// 与扫描批次不同，刮削 job 存在内存态任务表；必须明确失败，不能让调用方把
+/// 无人消费的 pending 队列一直轮询成 running。
+const SCRAPE_PIPELINE_DISABLED_ERROR: &str =
+    "媒体流水线已禁用（pipeline.enabled=false），刮削任务未执行";
 
 /// POST /admin/library/scan/start：单事务按库创建共享 batch_id 的 pending 任务。
 ///
@@ -187,30 +191,6 @@ pub(super) struct ScrapeInput {
     force: bool,
 }
 
-/// 范围内条目状态分布（movie/series）。
-async fn scrape_distribution(
-    db: &Db,
-    library_id: Option<i64>,
-    only_missing_tmdb: bool,
-) -> Vec<(String, i64)> {
-    let mut sql = String::from(
-        "SELECT scrape_status, COUNT(*) FROM item \
-         WHERE type IN ('movie', 'series')",
-    );
-    if only_missing_tmdb {
-        sql.push_str(" AND (tmdb_id IS NULL OR tmdb_id = '')");
-    }
-    if library_id.is_some() {
-        sql.push_str(" AND library_id = ?");
-    }
-    sql.push_str(" GROUP BY scrape_status");
-    let mut q = sqlx::query_as::<_, (String, i64)>(&sql);
-    if let Some(lid) = library_id {
-        q = q.bind(lid);
-    }
-    q.fetch_all(db.pool()).await.unwrap_or_default()
-}
-
 /// POST /admin/library/scrape/start：元数据刮削。force 时重置范围条目为 pending
 /// 并等待 Scrape 阶段清空 backlog；未配置 TMDB key 时候选计 skipped 立即完成（旧契约）。
 pub(super) async fn start_scrape(
@@ -222,6 +202,7 @@ pub(super) async fn start_scrape(
         None => (None, false),
     };
     let tmdb_configured = !st.cfg.tmdb.api_key.is_empty();
+    let pipeline_enabled = st.pipeline.is_enabled();
     let db = st.db.clone();
     let jobs = st.jobs.clone();
 
@@ -229,21 +210,8 @@ pub(super) async fn start_scrape(
     // 配置后由流水线自然消化——与旧行为一致）
     let mut reset_count = 0i64;
     if force {
-        let mut q = sqlx::query(
-            "UPDATE item SET scrape_status = 'pending', scrape_attempts = 0, updated_at = ? \
-             WHERE type IN ('movie', 'series')",
-        )
-        .bind(crate::emby::format_time_now());
-        if let Some(lid) = library_id {
-            q = sqlx::query(
-                "UPDATE item SET scrape_status = 'pending', scrape_attempts = 0, updated_at = ? \
-                 WHERE type IN ('movie', 'series') AND library_id = ?",
-            )
-            .bind(crate::emby::format_time_now())
-            .bind(lid);
-        }
-        match q.execute(db.pool()).await {
-            Ok(r) => reset_count = r.rows_affected() as i64,
+        match scrape_store::reset_scrape_pending(&st.db, library_id).await {
+            Ok(count) => reset_count = count as i64,
             Err(e) => {
                 tracing::error!(error = %e, "scrape force 重置失败");
                 return (StatusCode::INTERNAL_SERVER_ERROR, "重置失败").into_response();
@@ -255,8 +223,8 @@ pub(super) async fn start_scrape(
     let job_id = st.jobs.spawn("scrape", move |job_id| async move {
         // 未配置 key：沿用旧契约，候选计 skipped 后立即完成
         if !tmdb_configured {
-            let rows = scrape_distribution(&db, library_id, !force).await;
-            let skipped: i64 = rows.iter().map(|(_, c)| *c).sum();
+            let rows = scrape_store::scrape_status_counts(&db, library_id, !force).await?;
+            let skipped: i64 = rows.iter().map(|row| row.count).sum();
             return Ok(json!({
                 "library_id": library_id,
                 "force": force,
@@ -269,12 +237,18 @@ pub(super) async fn start_scrape(
             }));
         }
 
+        // 有 key 但流水线禁用：非 force 只报快照，不等待；force 无人消费 backlog，
+        // 必须立即失败，不能无限轮询 pending 永远不归零的队列。
+        if force && !pipeline_enabled {
+            anyhow::bail!(SCRAPE_PIPELINE_DISABLED_ERROR);
+        }
+
         // 已配置：非 force 仅上报分布快照（后台自动消化）；force 等 backlog 清空
-        let snapshot = |rows: Vec<(String, i64)>| {
+        let snapshot = |rows: &[scrape_store::ScrapeStatusCount]| {
             let pick = |name: &str| {
                 rows.iter()
-                    .find(|(s, _)| s == name)
-                    .map(|(_, c)| *c)
+                    .find(|row| row.scrape_status == name)
+                    .map(|row| row.count)
                     .unwrap_or(0)
             };
             json!({
@@ -293,25 +267,25 @@ pub(super) async fn start_scrape(
         });
 
         if !force {
-            let rows = scrape_distribution(&db, library_id, false).await;
+            let rows = scrape_store::scrape_status_counts(&db, library_id, false).await?;
             let pending_now = rows
                 .iter()
-                .find(|(s, _)| s == "pending")
-                .map(|(_, c)| *c)
+                .find(|row| row.scrape_status == "pending")
+                .map(|row| row.count)
                 .unwrap_or(0);
             jobs.set_progress(&job_id, format!("当前 pending {pending_now}"));
-            return Ok(merge_json(base, snapshot(rows)));
+            return Ok(merge_json(base, snapshot(&rows)));
         }
 
         loop {
-            let rows = scrape_distribution(&db, library_id, false).await;
+            let rows = scrape_store::scrape_status_counts(&db, library_id, false).await?;
             let remaining = rows
                 .iter()
-                .filter(|(s, _)| s == "pending" || s == "scraping")
-                .map(|(_, c)| *c)
+                .filter(|row| row.scrape_status == "pending" || row.scrape_status == "scraping")
+                .map(|row| row.count)
                 .sum::<i64>();
             if remaining == 0 {
-                let final_dist = snapshot(rows);
+                let final_dist = snapshot(&rows);
                 return Ok(merge_json(base, final_dist));
             }
             if jobs.is_cancelled(&job_id) {
@@ -464,7 +438,13 @@ pub(super) async fn start_watch(
 ) -> Response {
     let roots: Vec<PathBuf> = match body.and_then(|axum::extract::Json(b)| b.roots) {
         Some(list) if !list.is_empty() => list.into_iter().map(PathBuf::from).collect(),
-        _ => library_roots(&st).await,
+        _ => match library_roots(&st).await {
+            Ok(roots) => roots,
+            Err(e) => {
+                tracing::error!(error = %e, "start_watch: 查询媒体库挂载点失败");
+                return (StatusCode::INTERNAL_SERVER_ERROR, "查询媒体库路径失败").into_response();
+            }
+        },
     };
     if roots.is_empty() {
         return (

@@ -591,6 +591,96 @@ pub async fn manual_identify(
     Ok(true)
 }
 
+/// 刮削状态分布行：指定状态及该状态下的条目数。
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ScrapeStatusCount {
+    /// 条目刮削状态（pending/scraping/scraped/none/failed）。
+    pub scrape_status: String,
+    /// 该状态范围内的 movie/series 条目数。
+    pub count: i64,
+}
+
+/// 按状态统计范围内 movie/series 的刮削分布。
+///
+/// `library_id` 为 `Some` 时限定该库；`only_missing_tmdb` 为 true 时仅统计尚无
+/// TMDB ID 的条目。数据库查询失败时返回错误，由调用方明确失败，不用空分布冒充
+/// “没有候选”。
+pub async fn scrape_status_counts(
+    db: &Db,
+    library_id: Option<i64>,
+    only_missing_tmdb: bool,
+) -> Result<Vec<ScrapeStatusCount>> {
+    let mut sql = String::from(
+        "SELECT scrape_status, COUNT(*) AS count FROM item \
+         WHERE type IN ('movie', 'series')",
+    );
+    if only_missing_tmdb {
+        sql.push_str(" AND (tmdb_id IS NULL OR tmdb_id = '')");
+    }
+    if library_id.is_some() {
+        sql.push_str(" AND library_id = ?");
+    }
+    sql.push_str(" GROUP BY scrape_status");
+    let mut q = sqlx::query_as::<_, ScrapeStatusCount>(&sql);
+    if let Some(lid) = library_id {
+        q = q.bind(lid);
+    }
+    q.fetch_all(db.pool()).await.context("查询刮削状态分布失败")
+}
+
+/// 强制刮削：把范围内 movie/series 重置为 `pending` 并清零尝试次数。
+///
+/// 返回受影响条目数；`library_id` 为 `Some` 时限定该库。无论是否配置 TMDB key
+/// 都可执行此重置，数据库更新失败时返回错误。
+pub async fn reset_scrape_pending(db: &Db, library_id: Option<i64>) -> Result<u64> {
+    let now = emrs_core::emby::format_time_now();
+    let sql = if library_id.is_some() {
+        "UPDATE item SET scrape_status = 'pending', scrape_attempts = 0, updated_at = ? \
+         WHERE type IN ('movie', 'series') AND library_id = ?"
+    } else {
+        "UPDATE item SET scrape_status = 'pending', scrape_attempts = 0, updated_at = ? \
+         WHERE type IN ('movie', 'series')"
+    };
+    let mut q = sqlx::query(sql).bind(&now);
+    if let Some(lid) = library_id {
+        q = q.bind(lid);
+    }
+    let result = q
+        .execute(db.pool())
+        .await
+        .context("强制刮削重置条目状态失败")?;
+    Ok(result.rows_affected())
+}
+
+/// 管理端按刮削状态列出的条目行。
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ScrapeStatusItemRow {
+    /// 条目 id。
+    pub id: i64,
+    /// 条目标题。
+    pub title: String,
+    /// 条目类型（movie/series/season/episode）。
+    pub item_type: String,
+    /// 当前刮削状态。
+    pub scrape_status: Option<String>,
+    /// 已写入的 TMDB ID。
+    pub tmdb_id: Option<String>,
+}
+
+/// 按刮削状态列出管理端候选条目（按 id 升序，最多 200 条）。
+///
+/// 数据库查询失败时返回错误。
+pub async fn list_items_by_status(db: &Db, status: &str) -> Result<Vec<ScrapeStatusItemRow>> {
+    sqlx::query_as::<_, ScrapeStatusItemRow>(
+        "SELECT id, title, type AS item_type, scrape_status, tmdb_id FROM item \
+         WHERE scrape_status = ? ORDER BY id LIMIT 200",
+    )
+    .bind(status)
+    .fetch_all(db.pool())
+    .await
+    .context("按刮削状态查询条目失败")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{TmdbIdKind, classify_tmdb_id, parse_positive_tmdb_id};

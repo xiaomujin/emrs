@@ -15,7 +15,7 @@ use tower::ServiceExt;
 use emrs_core::config::Config;
 use emrs_infra::cache::MemoryCache;
 use emrs_infra::db::Db;
-use emrs_infra::stores::PlaybackStore;
+use emrs_infra::stores::user_data_store;
 use emrs_server::{AppState, router};
 
 async fn test_state() -> AppState {
@@ -107,7 +107,7 @@ async fn insert_movie(state: &AppState, title: &str) -> i64 {
 
 /// 读回真实用户进度行（无行返回 None）。
 async fn user_data(state: &AppState, item_id: i64) -> Option<emrs_infra::stores::UserItemData> {
-    PlaybackStore::get_user_data(&state.db, 1, item_id)
+    user_data_store::get_user_data(&state.db, 1, item_id)
         .await
         .unwrap()
 }

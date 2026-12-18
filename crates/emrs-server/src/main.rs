@@ -78,7 +78,7 @@ async fn main() -> Result<()> {
     tracing::info!(dialect = ?db.dialect(), "数据库就绪");
 
     // 首次启动自动创建默认管理员
-    match emrs_infra::auth_store::AuthStore::ensure_default_admin(&db).await {
+    match emrs_infra::stores::auth_store::AuthStore::ensure_default_admin(&db).await {
         Ok(Some(password)) => {
             tracing::info!("首次启动：已创建默认管理员 admin，初始密码：{password}（请尽快修改）");
         }

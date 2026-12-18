@@ -2,7 +2,7 @@
 //!
 //! `/Genres`、`/Persons`、`/Studios`、`/Tags` 端点数据源。旧版为空 stub，新表落地真数据。
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use std::collections::{HashMap, HashSet};
 
@@ -96,6 +96,131 @@ pub async fn upsert_by_name(db: &Db, table: &'static str, name: &str) -> i64 {
             0
         }
     }
+}
+
+/// 刮削人物 upsert 的结果。
+#[derive(Debug, Clone, Copy)]
+pub struct ScrapedPerson {
+    /// 本次命中或新增的 `people.id`。
+    pub id: i64,
+    /// 该人物详情尚未回填（传记为空且生日、忌日均空），调用方应抓取详情。
+    pub needs_enrich: bool,
+}
+
+/// 查询已有刮削人物状态用的行类型。
+#[derive(Debug, sqlx::FromRow)]
+struct PeopleScrapeState {
+    id: i64,
+    description: Option<String>,
+    birthday: Option<String>,
+    deathday: Option<String>,
+}
+
+/// 按 `tmdb_id` 幂等 upsert 刮削人物，返回真实行 ID 与是否需要回填详情。
+///
+/// 命中已有行时同步姓名，只有传记为空且生日、忌日均缺时才要求回填，避免重复请求
+/// `person/{id}`；未命中时用单条 INSERT 的本次写入 ID（SQLite/PostgreSQL 取
+/// `RETURNING id`，MySQL 取 `last_insert_id()`）并标记需要回填。
+/// 查询、更新或插入失败均返回错误，不回退到无效 ID 或吞掉数据库故障。
+///
+/// # Errors
+///
+/// 查询、更新已有行或插入新行失败时返回错误。
+pub async fn upsert_scraped_person(
+    db: &Db,
+    tmdb_id: i64,
+    name: &str,
+    original_name: Option<&str>,
+    gender: Option<i64>,
+    now: &str,
+) -> Result<ScrapedPerson> {
+    let tmdb_id_str = tmdb_id.to_string();
+    let existing: Option<PeopleScrapeState> = sqlx::query_as(
+        "SELECT id, description, birthday, deathday FROM people \
+         WHERE tmdb_id = ? LIMIT 1",
+    )
+    .bind(&tmdb_id_str)
+    .fetch_optional(db.pool())
+    .await
+    .context("查询已有刮削人物失败")?;
+
+    if let Some(row) = existing {
+        let done = sqlx::query("UPDATE people SET name = ?, updated_at = ? WHERE id = ?")
+            .bind(name)
+            .bind(now)
+            .bind(row.id)
+            .execute(db.pool())
+            .await
+            .context("更新刮削人物姓名失败")?;
+        if done.rows_affected() == 0 {
+            bail!("刮削人物在更新前已不存在: {}", row.id);
+        }
+        let needs_enrich = row
+            .description
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+            && row.birthday.is_none()
+            && row.deathday.is_none();
+        return Ok(ScrapedPerson {
+            id: row.id,
+            needs_enrich,
+        });
+    }
+
+    let id = insert::insert_returning_id(
+        db.pool(),
+        db.dialect(),
+        "INSERT INTO people (tmdb_id, name, original_name, gender, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+        "INSERT INTO people (tmdb_id, name, original_name, gender, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?)",
+        |q| {
+            q.bind(&tmdb_id_str)
+                .bind(name)
+                .bind(original_name)
+                .bind(gender.unwrap_or(0))
+                .bind(now)
+                .bind(now)
+        },
+    )
+    .await
+    .context("插入刮削人物失败")?;
+    Ok(ScrapedPerson {
+        id,
+        needs_enrich: true,
+    })
+}
+
+/// 回填刮削人物详情：用非空 TMDB 值更新传记、生日、忌日，不覆盖已有值。
+///
+/// # Errors
+///
+/// 更新失败或目标人物已不存在时返回错误。
+pub async fn save_person_details(
+    db: &Db,
+    people_id: i64,
+    biography: Option<&str>,
+    birthday: Option<&str>,
+    deathday: Option<&str>,
+    now: &str,
+) -> Result<()> {
+    let done = sqlx::query(
+        "UPDATE people SET description = COALESCE(?, description), \
+         birthday = COALESCE(?, birthday), deathday = COALESCE(?, deathday), \
+         updated_at = ? WHERE id = ?",
+    )
+    .bind(biography)
+    .bind(birthday)
+    .bind(deathday)
+    .bind(now)
+    .bind(people_id)
+    .execute(db.pool())
+    .await
+    .context("回写人物详情失败")?;
+    if done.rows_affected() == 0 {
+        bail!("回写人物详情时目标已不存在: {people_id}");
+    }
+    Ok(())
 }
 
 /// 单个人物 brief（Emby `People` 数组元素）。

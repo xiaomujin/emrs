@@ -195,66 +195,6 @@ const SEASON_COLS: &str = "i.id, i.library_id AS library_id, 'Season' AS item_ty
     i.community_rating, i.official_rating, i.tagline, i.sort_title, \
     i.end_date, i.status, i.production_year";
 
-/// 旧列表入口的统一适配：按标题升序查询指定类型（可限定库）。
-async fn legacy_list(
-    db: &Db,
-    user_id: i64,
-    item_types: Vec<ItemType>,
-    library_id: Option<i64>,
-    limit: i64,
-    start: i64,
-) -> Result<ItemsResult> {
-    let query = ItemQuery {
-        user_id,
-        library_id,
-        item_types,
-        limit: normalize_limit(Some(limit)),
-        start: normalize_start(Some(start)),
-        ..ItemQuery::default()
-    };
-    query_items(db, &query).await
-}
-
-/// 查询所有 Movies（既有调用方入口，统一走 [`query_items`]）。
-pub async fn list_movies(db: &Db, user_id: i64, limit: i64, start: i64) -> Result<ItemsResult> {
-    legacy_list(db, user_id, vec![ItemType::Movie], None, limit, start).await
-}
-
-/// 按库 ID 查询 Movies；库过滤同时作用于 COUNT 与分页行查询。
-pub async fn list_movies_by_library(
-    db: &Db,
-    user_id: i64,
-    library_id: Option<i64>,
-    limit: i64,
-    start: i64,
-) -> Result<ItemsResult> {
-    legacy_list(db, user_id, vec![ItemType::Movie], library_id, limit, start).await
-}
-
-/// 查询所有 Series（既有调用方入口，统一走 [`query_items`]）。
-pub async fn list_series(db: &Db, user_id: i64, limit: i64, start: i64) -> Result<ItemsResult> {
-    legacy_list(db, user_id, vec![ItemType::Series], None, limit, start).await
-}
-
-/// 按库 ID 查询 Series；库过滤同时作用于 COUNT 与分页行查询。
-pub async fn list_series_by_library(
-    db: &Db,
-    user_id: i64,
-    library_id: Option<i64>,
-    limit: i64,
-    start: i64,
-) -> Result<ItemsResult> {
-    legacy_list(
-        db,
-        user_id,
-        vec![ItemType::Series],
-        library_id,
-        limit,
-        start,
-    )
-    .await
-}
-
 /// 查询单个 Item 详情（Movie/Series，folder 项，含用户数据）。
 pub async fn get_item(db: &Db, id: i64, user_id: i64) -> Result<Option<ItemRow>> {
     let item = sqlx::query_as::<_, ItemRow>(&format!(
@@ -393,22 +333,6 @@ fn page_window(total: usize, start: i64, limit: i64) -> (usize, usize) {
     let skip = usize::try_from(start).unwrap_or(usize::MAX);
     let end = usize::try_from(end).unwrap_or(usize::MAX);
     (skip, end.saturating_sub(skip))
-}
-
-/// 查询用户的 Resume（继续观看）列表；兼容既有 Vec 调用方，只返回当页条目。
-pub async fn list_resume(
-    db: &Db,
-    user_id: i64,
-    library_id: Option<i64>,
-    parent_item: Option<i64>,
-    limit: i64,
-    start: i64,
-) -> Result<Vec<ResumeEntry>> {
-    Ok(
-        list_resume_page(db, user_id, library_id, parent_item, limit, start)
-            .await?
-            .items,
-    )
 }
 
 /// 查询 Resume 分页：`total` 是去重合并后的完整条数（分页前），空页也返回准确 total。
@@ -859,19 +783,6 @@ pub async fn list_latest(
         .await
         .context("list_latest")?;
     Ok(rows)
-}
-
-/// 查询 NextUp（接下来播放）列表；兼容既有 Vec 调用方，只返回当页条目。
-pub async fn list_next_up(
-    db: &Db,
-    user_id: i64,
-    series_id: Option<i64>,
-    limit: i64,
-    start: i64,
-) -> Result<Vec<ItemRow>> {
-    Ok(list_next_up_page(db, user_id, series_id, limit, start)
-        .await?
-        .items)
 }
 
 /// 查询 NextUp 分页：`total` 为分页前（每剧去重后）的总条数，空页仍保留准确 total。

@@ -5,16 +5,18 @@
 //! 无来源位置的旧 `.strm` 保留。
 //!
 //! 夹具全部放在 `tempfile::TempDir` 中，不访问外网；只使用公开的
-//! `Scanner::scan_path`、`Pipeline::detect_deletions*` 与 `ItemsStore`/`PlaybackStore`。
+//! `Scanner::scan_path`、`Pipeline::detect_deletions*` 与领域 `item_store`、`media_store`、
+//! `user_data_store` 接口。
 
 use std::path::Path;
 use std::sync::Arc;
 
 use emrs_core::config::{PipelineConfig, StorageConfig};
+use emrs_core::query::{ItemQuery, ItemType};
 use emrs_infra::db::Db;
 use emrs_infra::http_client::Outbound;
 use emrs_infra::scanner::Scanner;
-use emrs_infra::stores::{ItemRow, ItemsStore, PlaybackStore};
+use emrs_infra::stores::{ItemRow, item_store, media_store, user_data_store};
 use emrs_service::importer::pipeline::Pipeline;
 
 /// 测试用户 id（`user_item_data` 无用户外键，任意正整数即可）。
@@ -55,7 +57,13 @@ async fn scan(db: &Arc<Db>, library: &Path) {
 
 /// 按标题在公开电影列表中定位扫描出的条目。
 async fn movie(db: &Db, title: &str) -> ItemRow {
-    ItemsStore::list_movies(db, USER_ID, 50, 0)
+    let query = ItemQuery {
+        user_id: USER_ID,
+        item_types: vec![ItemType::Movie],
+        limit: 50,
+        ..Default::default()
+    };
+    item_store::query_items(db, &query)
         .await
         .unwrap()
         .items
@@ -64,32 +72,32 @@ async fn movie(db: &Db, title: &str) -> ItemRow {
         .unwrap_or_else(|| panic!("未找到电影条目：{title}"))
 }
 
-/// 通过公开 Store 门面写入收藏、开播次数与播放进度。
+/// 通过公开用户数据 store 写入收藏、开播次数与播放进度。
 async fn mark_favorite_with_progress(db: &Db, item_id: i64, play_ms: i64) {
-    PlaybackStore::toggle_favorite(db, USER_ID, item_id, true)
+    user_data_store::toggle_favorite(db, USER_ID, item_id, true)
         .await
         .unwrap();
-    PlaybackStore::mark_started(db, USER_ID, item_id)
+    user_data_store::mark_started(db, USER_ID, item_id)
         .await
         .unwrap();
-    PlaybackStore::upsert_progress(db, USER_ID, item_id, play_ms, false)
+    user_data_store::upsert_progress(db, USER_ID, item_id, play_ms, false)
         .await
         .unwrap();
 }
 
-/// 通过公开 Store 门面断言媒体条目、媒体源、收藏与播放进度均仍保留。
+/// 通过公开领域 store 断言媒体条目、媒体源、收藏与播放进度均仍保留。
 async fn assert_preserved(db: &Db, item_id: i64, play_ms: i64) {
-    let item = ItemsStore::get_item(db, item_id, USER_ID)
+    let item = item_store::get_item(db, item_id, USER_ID)
         .await
         .unwrap()
         .expect("清理后媒体条目不应丢失");
     assert_eq!(item.is_favorite, 1, "收藏标记不应丢失");
     assert_eq!(item.play_ms, play_ms, "播放进度不应丢失");
 
-    let sources = ItemsStore::list_media_sources(db, item_id).await.unwrap();
+    let sources = media_store::list_media_sources(db, item_id).await.unwrap();
     assert_eq!(sources.len(), 1, "媒体源不应被清理");
 
-    let data = PlaybackStore::get_user_data(db, USER_ID, item_id)
+    let data = user_data_store::get_user_data(db, USER_ID, item_id)
         .await
         .unwrap()
         .expect("收藏与进度记录不应丢失");
@@ -97,7 +105,7 @@ async fn assert_preserved(db: &Db, item_id: i64, play_ms: i64) {
     assert_eq!(data.playback_position_ticks, Some(play_ms * 10_000));
     assert_eq!(data.play_count, 1);
 
-    let favorites = ItemsStore::list_favorites(db, USER_ID, Some("Movie"), 50, 0)
+    let favorites = item_store::list_favorites(db, USER_ID, Some("Movie"), 50, 0)
         .await
         .unwrap();
     assert!(
@@ -160,7 +168,7 @@ async fn local_relative_strm_target_survives_cleanup() {
 
     assert_preserved(&db, item.id, 42_000).await;
     assert!(
-        ItemsStore::item_exists(&db, witness.id).await.unwrap(),
+        item_store::item_exists(&db, witness.id).await.unwrap(),
         "库内正常本地媒体见证不应受影响"
     );
 }
@@ -211,14 +219,14 @@ async fn missing_source_with_mount_witness_waits_two_checks_then_cleans() {
 
     pipeline.detect_deletions().await.unwrap();
     assert!(
-        ItemsStore::get_item(&db, item.id, USER_ID)
+        item_store::get_item(&db, item.id, USER_ID)
             .await
             .unwrap()
             .is_none(),
         "第二次确认且宽限为 0 后应清理缺失源"
     );
     assert!(
-        ItemsStore::item_exists(&db, witness.id).await.unwrap(),
+        item_store::item_exists(&db, witness.id).await.unwrap(),
         "同挂载点的在线见证应保留"
     );
 }
@@ -251,7 +259,7 @@ async fn recovery_resets_missing_confirmation_window() {
 
     pipeline.detect_deletions().await.unwrap();
     assert!(
-        ItemsStore::get_item(&db, item.id, USER_ID)
+        item_store::get_item(&db, item.id, USER_ID)
             .await
             .unwrap()
             .is_none(),
@@ -286,10 +294,10 @@ async fn all_sources_missing_at_one_mount_kept_despite_other_online_library() {
 
     assert_preserved(&db, gone_alpha.id, 20_000).await;
     assert!(
-        ItemsStore::item_exists(&db, gone_beta.id).await.unwrap(),
+        item_store::item_exists(&db, gone_beta.id).await.unwrap(),
         "同挂载点无在线见证时整组源都应保留"
     );
-    assert!(ItemsStore::item_exists(&db, alive.id).await.unwrap());
+    assert!(item_store::item_exists(&db, alive.id).await.unwrap());
 }
 
 /// 指定库清理只读取该库与自己的挂载点；A 库的检查不得清理 B 库的缺失源。
@@ -324,10 +332,10 @@ async fn detect_for_library_leaves_other_library_untouched() {
         .await
         .unwrap();
     assert!(
-        ItemsStore::item_exists(&db, beta.id).await.unwrap(),
+        item_store::item_exists(&db, beta.id).await.unwrap(),
         "只检查 A 库不得清理 B 库"
     );
-    assert!(ItemsStore::item_exists(&db, alpha.id).await.unwrap());
+    assert!(item_store::item_exists(&db, alpha.id).await.unwrap());
 
     pipeline
         .detect_deletions_for_library(beta_library)
@@ -338,10 +346,10 @@ async fn detect_for_library_leaves_other_library_untouched() {
         .await
         .unwrap();
     assert!(
-        !ItemsStore::item_exists(&db, beta.id).await.unwrap(),
+        !item_store::item_exists(&db, beta.id).await.unwrap(),
         "B 库两次确认后应清理"
     );
-    assert!(ItemsStore::item_exists(&db, alpha.id).await.unwrap());
+    assert!(item_store::item_exists(&db, alpha.id).await.unwrap());
 }
 
 /// 默认宽限期为 24 小时：两次确认但未满宽限期时不得清理。
@@ -368,7 +376,7 @@ async fn default_grace_keeps_missing_source_after_two_checks() {
     pipeline.detect_deletions().await.unwrap();
 
     assert_preserved(&db, item.id, 7_000).await;
-    assert!(ItemsStore::item_exists(&db, witness.id).await.unwrap());
+    assert!(item_store::item_exists(&db, witness.id).await.unwrap());
 }
 
 /// 无来源位置的旧 `.strm`（显式构造 origin 为 NULL）即使目标缺失也保留记录和用户数据。
@@ -427,13 +435,13 @@ async fn known_origin_strm_is_judged_by_source_file_only() {
     pipeline.detect_deletions().await.unwrap();
     pipeline.detect_deletions().await.unwrap();
     assert_preserved(&db, remote.id, 10_000).await;
-    assert!(ItemsStore::item_exists(&db, local.id).await.unwrap());
+    assert!(item_store::item_exists(&db, local.id).await.unwrap());
 
     // 改写 STRM 目标并用真实重扫刷新目标：来源文件仍在，不检查新 URL，也不误删。
     let updated_url = "https://example.invalid/updated-target.mkv";
     write_file(&remote_source, format!("{updated_url}\n").as_bytes());
     scan(&db, &library).await;
-    let sources = ItemsStore::list_media_sources(&db, remote.id)
+    let sources = media_store::list_media_sources(&db, remote.id)
         .await
         .unwrap();
     assert_eq!(sources.len(), 1, "重扫应只刷新原来源的目标");
@@ -474,18 +482,18 @@ async fn removed_strm_origin_is_cleaned_only_with_mount_witness() {
 
     pipeline.detect_deletions().await.unwrap();
     assert_preserved(&db, item.id, 13_000).await;
-    assert!(ItemsStore::item_exists(&db, quiet_item.id).await.unwrap());
+    assert!(item_store::item_exists(&db, quiet_item.id).await.unwrap());
     pipeline.detect_deletions().await.unwrap();
 
     assert!(
-        ItemsStore::get_item(&db, item.id, USER_ID)
+        item_store::get_item(&db, item.id, USER_ID)
             .await
             .unwrap()
             .is_none(),
         "有见证的挂载点第二次确认后应清理缺失来源的 STRM"
     );
     assert!(
-        ItemsStore::item_exists(&db, quiet_item.id).await.unwrap(),
+        item_store::item_exists(&db, quiet_item.id).await.unwrap(),
         "无在线见证的挂载点必须保留缺失来源的 STRM"
     );
     assert!(witnessed.join("Witness 2024.mkv").exists());
@@ -536,7 +544,7 @@ async fn same_library_mounts_do_not_vouch_for_each_other() {
         .await
         .unwrap();
     assert_preserved(&db, item_a.id, 33_000).await;
-    assert!(ItemsStore::item_exists(&db, item_b.id).await.unwrap());
+    assert!(item_store::item_exists(&db, item_b.id).await.unwrap());
 
     // A 根整个离线时同样保留，仍不能借 B 的在线文件清理。
     std::fs::rename(&mount_a, workspace.join("mount-a-offline")).unwrap();
@@ -549,7 +557,7 @@ async fn same_library_mounts_do_not_vouch_for_each_other() {
         .await
         .unwrap();
     assert_preserved(&db, item_a.id, 33_000).await;
-    assert!(ItemsStore::item_exists(&db, item_b.id).await.unwrap());
+    assert!(item_store::item_exists(&db, item_b.id).await.unwrap());
 }
 
 /// 页边界：首页 128 个源均不可读、唯一可读见证在第二页时，首次删 0、第二次精确清 129 个。
@@ -578,7 +586,7 @@ async fn witness_on_later_page_supports_two_check_cleanup() {
     write_file(&library_dir.join("Cross Page Witness 2024.mkv"), b"witness");
     scan(&db, &library_dir).await;
     let witness = movie(&db, "Cross Page Witness").await;
-    assert!(ItemsStore::item_exists(&db, witness.id).await.unwrap());
+    assert!(item_store::item_exists(&db, witness.id).await.unwrap());
     let library_id = item.library_id.expect("电影应归属媒体库");
 
     // 保留数据库里的 filler 元数据，只移除夹具文件：第一页 128 个源全部不可读。
@@ -637,11 +645,11 @@ async fn witness_on_later_page_supports_two_check_cleanup() {
         "第二次应精确清理 129 个缺失源"
     );
     assert!(
-        ItemsStore::get_item(&db, item.id, USER_ID)
+        item_store::get_item(&db, item.id, USER_ID)
             .await
             .unwrap()
             .is_none(),
         "后续页见证应让首页缺失候选在第二次确认后完成清理"
     );
-    assert!(ItemsStore::item_exists(&db, witness.id).await.unwrap());
+    assert!(item_store::item_exists(&db, witness.id).await.unwrap());
 }

@@ -6,7 +6,7 @@ use axum::response::{IntoResponse, Response};
 
 use crate::emby::ViewsUserData;
 use emrs_infra::db::Db;
-use emrs_infra::stores::PlaybackStore;
+use emrs_infra::stores::user_data_store;
 
 use super::resolve_item_id;
 use crate::state::AppState;
@@ -23,7 +23,7 @@ pub(super) async fn toggle_favorite(
     };
     let is_favorite = method == Method::POST;
 
-    match PlaybackStore::toggle_favorite(&st.db, user_id, target, is_favorite).await {
+    match user_data_store::toggle_favorite(&st.db, user_id, target, is_favorite).await {
         Ok(()) => favorite_response(&st.db, user_id, target).await,
         Err(e) => {
             tracing::error!(error = %e, "toggle_favorite failed");
@@ -40,7 +40,7 @@ pub(super) async fn delete_favorite(
     let Some(target) = resolve_item_id(&st, &item_id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    match PlaybackStore::toggle_favorite(&st.db, user_id, target, false).await {
+    match user_data_store::toggle_favorite(&st.db, user_id, target, false).await {
         Ok(()) => favorite_response(&st.db, user_id, target).await,
         Err(e) => {
             tracing::error!(error = %e, "delete_favorite failed");
@@ -52,7 +52,7 @@ pub(super) async fn delete_favorite(
 /// 收藏操作的 UserData 响应体：回读 user_item_data 实际字段（对齐 Emby UserDataDto）。
 /// 回读失败或无行时退回默认体，保证始终返回对象（Hills 等客户端解析 body 为对象）。
 async fn favorite_response(db: &Db, user_id: i64, item_id: i64) -> Response {
-    let body = match PlaybackStore::get_user_data(db, user_id, item_id).await {
+    let body = match user_data_store::get_user_data(db, user_id, item_id).await {
         Ok(Some(d)) => crate::emby::to_views_user_data(&d),
         _ => ViewsUserData::default(),
     };
@@ -69,7 +69,7 @@ pub(super) async fn mark_played(
         return StatusCode::NOT_FOUND.into_response();
     };
     let played = method == Method::POST;
-    match PlaybackStore::mark_played(&st.db, user_id, target, played).await {
+    match user_data_store::mark_played(&st.db, user_id, target, played).await {
         Ok(()) => played_response(&st.db, user_id, target).await,
         Err(e) => {
             tracing::error!(error = %e, "mark_played failed");
@@ -86,7 +86,7 @@ pub(super) async fn mark_played_delete(
     let Some(target) = resolve_item_id(&st, &item_id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    match PlaybackStore::mark_played(&st.db, user_id, target, false).await {
+    match user_data_store::mark_played(&st.db, user_id, target, false).await {
         Ok(()) => played_response(&st.db, user_id, target).await,
         Err(e) => {
             tracing::error!(error = %e, "mark_played_delete failed");
@@ -103,7 +103,7 @@ pub(super) async fn hide_from_resume(
     let Some(target) = resolve_item_id(&st, &item_id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    match PlaybackStore::mark_played(&st.db, user_id, target, true).await {
+    match user_data_store::mark_played(&st.db, user_id, target, true).await {
         Ok(()) => played_response(&st.db, user_id, target).await,
         Err(e) => {
             tracing::error!(error = %e, "hide_from_resume failed");
@@ -116,7 +116,7 @@ pub(super) async fn hide_from_resume(
 /// `item_id` 为路径原始 id（响应 ItemId 字段），`target` 为写操作落库的 item id（回读键）。
 /// 回读失败或无行时退回默认体，保证始终返回对象（Hills 等客户端解析 body 为对象）。
 async fn played_response(db: &Db, user_id: i64, target: i64) -> Response {
-    let user_data = match PlaybackStore::get_user_data(db, user_id, target).await {
+    let user_data = match user_data_store::get_user_data(db, user_id, target).await {
         Ok(Some(d)) => crate::emby::to_views_user_data(&d),
         _ => ViewsUserData::default(),
     };

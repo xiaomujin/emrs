@@ -2,8 +2,10 @@
 //!
 //! 新表 `media_source` 替代旧 `video_media`；`external_subtitle` 替代旧
 //! `video_subtitle`（只存外部字幕，内嵌流走 `media_source.metadata` JSON）。
-//! PlaybackInfo 输出 [`super::MediaSourceRow`]，路由层 `media_sources_json` /
-//! `media_streams_json` 直接消费。
+//! PlaybackInfo 输出 [`super::MediaSourceRow`]；取流按 uuid 查 [`PlaybackSourceRow`]，
+//! DTO 层经 [`list_external_subtitles`] 一次批取多源外挂字幕后再组装。
+
+use std::collections::HashMap;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -69,8 +71,6 @@ pub struct StreamInfo {
     /// h264 是否 AVC 封装（决定 NalLengthSize）
     pub is_avc: Option<bool>,
 }
-
-use std::collections::HashMap;
 
 /// 批量查询多个 item 的视频分辨率（width/height），列表端点顶层输出用。
 ///
@@ -159,6 +159,125 @@ pub async fn list_media_sources(db: &Db, item_id: i64) -> Result<Vec<MediaSource
     .await
     .context("list_media_sources")?;
     Ok(rows)
+}
+
+/// 播放取流所需的媒体源最小行：按 uuid 定位，供本地 Range 与直链分派共用。
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PlaybackSourceRow {
+    /// 统一后的播放地址：`COALESCE(path, remote_path)`。
+    pub path_url: Option<String>,
+    /// 归一化后的路径类型：file→local、strm→strm，其余保留原 protocol；NULL 表示普通 http 直链。
+    pub path_type: Option<String>,
+}
+
+/// 按 uuid 查询取流所需的媒体源（只取首行，与旧取流入口一致）。
+///
+/// # Errors
+///
+/// 数据库查询失败时返回错误。
+pub async fn find_playback_source(db: &Db, uuid: &str) -> Result<Option<PlaybackSourceRow>> {
+    sqlx::query_as::<_, PlaybackSourceRow>(
+        "SELECT COALESCE(path, remote_path) AS path_url, \
+                CASE protocol WHEN 'file' THEN 'local' WHEN 'strm' THEN 'strm' ELSE protocol END AS path_type \
+         FROM media_source \
+         WHERE uuid = ? LIMIT 1",
+    )
+    .bind(uuid)
+    .fetch_optional(db.pool())
+    .await
+    .context("按 uuid 查询播放媒体源")
+}
+
+/// 按 uuid 查询媒体源自增 id（字幕端点按内部序号定位时使用）。
+///
+/// # Errors
+///
+/// 数据库查询失败时返回错误。
+pub async fn find_media_source_id(db: &Db, uuid: &str) -> Result<Option<i64>> {
+    sqlx::query_scalar::<_, i64>("SELECT id FROM media_source WHERE uuid = ? LIMIT 1")
+        .bind(uuid)
+        .fetch_optional(db.pool())
+        .await
+        .context("按 uuid 查询媒体源 id")
+}
+
+/// 按媒体源 id 与 0 基内部序号查询外挂字幕的本地文件路径。
+///
+/// 行按 `id` 升序偏移，与 DTO 的 `DeliveryUrl` `/Videos/{uuid}/Subtitles/{i}`
+/// 使用同一序号。
+///
+/// # Errors
+///
+/// 数据库查询失败或路径列无法解码时返回错误。
+pub async fn get_subtitle_path(db: &Db, media_id: i64, index: i64) -> Result<Option<String>> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT path FROM external_subtitle \
+         WHERE media_source_id = ? ORDER BY id LIMIT 1 OFFSET ?",
+    )
+    .bind(media_id)
+    .bind(index.max(0))
+    .fetch_optional(db.pool())
+    .await
+    .context("查询外部字幕路径")
+}
+
+/// `external_subtitle` 行：按来源归属，供 DTO 组装该源的外部字幕流。
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ExternalSubtitleRow {
+    /// 所属 `media_source` 自增 id；批量结果按它稳定索引。
+    pub media_source_id: i64,
+    /// 字幕文件名（原始显示标题）。
+    pub display_title: Option<String>,
+    /// 字幕编码名（如 subrip/ass）。
+    pub codec: Option<String>,
+    /// 本地字幕文件路径。
+    pub path: Option<String>,
+    /// 是否强制字幕，以 0/1 整数承载（sqlx Any 下 bool 解码失败）。
+    pub is_forced: i64,
+}
+
+/// 一次批取多个媒体源的外挂字幕，返回 `media_source_id → 字幕行（按 id 升序）`。
+///
+/// 空输入直接返回空表；来源较多时按固定页大小分块查询，避免绑定参数超过
+/// SQLite 等驱动的上限。同一来源的全部字幕总在同一块内，组内顺序即全局 `id` 顺序。
+///
+/// # Errors
+///
+/// 任一分块数据库查询失败时返回错误。
+pub async fn list_external_subtitles(
+    db: &Db,
+    media_source_ids: &[i64],
+) -> Result<HashMap<i64, Vec<ExternalSubtitleRow>>> {
+    // 单次 `IN (...)` 的来源个数上限，远低于 SQLite 的绑定参数上限。
+    const BATCH: usize = 400;
+    let mut ids = media_source_ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut grouped: HashMap<i64, Vec<ExternalSubtitleRow>> = HashMap::new();
+    for chunk in ids.chunks(BATCH) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT media_source_id, display_title, codec, path, is_forced \
+             FROM external_subtitle WHERE media_source_id IN ({placeholders}) ORDER BY id"
+        );
+        let mut q = sqlx::query_as::<_, ExternalSubtitleRow>(&sql);
+        for id in chunk {
+            q = q.bind(id);
+        }
+        let rows = q
+            .fetch_all(db.pool())
+            .await
+            .context("批量查询外部字幕失败")?;
+        for row in rows {
+            grouped.entry(row.media_source_id).or_default().push(row);
+        }
+    }
+    Ok(grouped)
 }
 
 // ---------------------------------------------------------------------------

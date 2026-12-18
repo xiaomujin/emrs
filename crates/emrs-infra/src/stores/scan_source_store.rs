@@ -1,15 +1,16 @@
-//! 扫描来源身份读写：`media_source.origin_*` 指纹匹配、旧目标回退、原地刷新与追加。
+//! 扫描导入写入：来源身份匹配、原地刷新、条目与 NFO 元数据写入及新电影首源事务。
 //!
 //! 来源是实际扫描到的本地视频或 `.strm` 文件（规范路径 + mtime 纳秒 + 大小）；播放目标是
 //! 本地视频路径或 `.strm` 解析出的 URL（`protocol` / `path` / `remote_path`）。匹配优先同库
 //! `origin_path`；仅旧库 `origin_path IS NULL` 的行才按旧播放目标回退并回填来源。来源文件
 //! 不变时不写源；被替换或目标变化时用单条 UPDATE 原地刷新并复位旧探测信息，保留 uuid、
-//! 条目归属与用户数据。新源总是追加，绝不按 `item_id` 删除其它来源。
+//! 条目归属与用户数据。新源总是追加，绝不按 `item_id` 删除其它来源。新建电影的首个媒体源
+//! 与电影条目写入同一事务，任一 SQL 失败整体回滚，不留下无来源电影。
 
 use anyhow::{Context, Result};
 
 use super::insert;
-use crate::db::Db;
+use crate::db::{Db, Dialect};
 use crate::filename::{self, ParsedName};
 
 /// 扫描匹配需要的 `media_source` 身份与指纹快照。
@@ -82,6 +83,48 @@ pub struct ScannedSource {
     pub file_size: Option<i64>,
 }
 
+/// 尚未绑定条目的扫描源写入内容，供新电影与首源共用同一事务。
+#[derive(Debug, Clone)]
+pub struct SourceDraft {
+    pub name: String,
+    pub target: PlaybackTarget,
+    pub origin: SourceOrigin,
+    pub container: Option<String>,
+    pub file_size: Option<i64>,
+}
+
+impl SourceDraft {
+    /// 绑定已确定的条目 id，形成一条待写入的媒体源。
+    pub fn bind(&self, item_id: i64) -> ScannedSource {
+        ScannedSource {
+            item_id,
+            name: self.name.clone(),
+            target: self.target.clone(),
+            origin: self.origin.clone(),
+            container: self.container.clone(),
+            file_size: self.file_size,
+        }
+    }
+}
+
+/// 一条媒体源的保存结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavedSource {
+    /// 保存或复用的 `media_source.id`。
+    pub media_source_id: i64,
+    /// 是否复用未变的旧源（含旧库来源回填）。
+    pub reused: bool,
+}
+
+/// 新电影与首个媒体源在同一事务内写入的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewMovieImport {
+    /// 本次插入的 `item.id`。
+    pub item_id: i64,
+    /// 本次插入的首个 `media_source.id`。
+    pub media_source_id: i64,
+}
+
 /// 电影识别键：优先 NFO，其次文件名 provider/年份（由调用方合并后传入）。
 #[derive(Debug, Clone, Default)]
 pub struct MovieIdentity {
@@ -90,6 +133,23 @@ pub struct MovieIdentity {
     pub tmdb_id: Option<String>,
     pub imdb_id: Option<String>,
     pub tvdb_id: Option<String>,
+}
+
+/// NFO 标量元数据更新内容；标题仅参与 `sort_title` 推导，不覆盖条目标题。
+#[derive(Debug, Clone, Copy)]
+pub struct ItemMetadata<'a> {
+    pub title: &'a str,
+    pub description: Option<&'a str>,
+    pub date_air: Option<&'a str>,
+    pub year: Option<i32>,
+    pub tmdb_id: Option<&'a str>,
+    pub imdb_id: Option<&'a str>,
+    pub tvdb_id: Option<&'a str>,
+    pub runtime: Option<i64>,
+    pub tagline: Option<&'a str>,
+    pub status: Option<&'a str>,
+    pub official_rating: Option<&'a str>,
+    pub community_rating: Option<f64>,
 }
 
 /// 同库按 `origin_path` 查已有媒体源（最高优先级）。
@@ -134,6 +194,24 @@ pub async fn find_legacy_by_target(
     .context("按旧播放目标查询媒体源失败")
 }
 
+/// 扫描来源匹配：优先同库 `origin_path`，未命中时仅旧库空来源行按播放目标回退。
+pub async fn find_existing_source(
+    db: &Db,
+    library_id: i64,
+    origin: &SourceOrigin,
+    target: &PlaybackTarget,
+) -> Result<Option<ScanSourceRow>> {
+    if let Some(row) = find_by_origin(db, library_id, &origin.path).await? {
+        return Ok(Some(row));
+    }
+    let legacy_target = target
+        .path
+        .as_deref()
+        .or(target.remote_path.as_deref())
+        .unwrap_or("");
+    find_legacy_by_target(db, library_id, legacy_target).await
+}
+
 /// 旧行只回填来源路径/指纹，不改 uuid、所属条目与已探测元数据。
 pub async fn backfill_origin(
     db: &Db,
@@ -158,10 +236,24 @@ pub async fn backfill_origin(
 
 /// 追加一条新源并用单语句取回本次自增 id（不删除同条目既有源）。
 pub async fn insert_source(db: &Db, scanned: &ScannedSource, uuid: &str, now: &str) -> Result<i64> {
+    insert_source_row(db.pool(), db.dialect(), scanned, uuid, now).await
+}
+
+/// 在给定执行器上插入媒体源并确定性取回本次自增 id。
+async fn insert_source_row<'e, E>(
+    executor: E,
+    dialect: Dialect,
+    scanned: &'e ScannedSource,
+    uuid: &'e str,
+    now: &'e str,
+) -> Result<i64>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Any>,
+{
     let status = scanned.target.initial_status();
     insert::insert_returning_id(
-        db.pool(),
-        db.dialect(),
+        executor,
+        dialect,
         "INSERT INTO media_source (uuid, item_id, name, status, protocol, path, remote_path, \
          container, file_size, file_duration, metadata, chapters, origin_path, origin_mtime_ns, \
          origin_size, created_at, updated_at) \
@@ -224,6 +316,53 @@ pub async fn refresh_source(
     .await
     .context("刷新 media_source 来源/目标失败")?;
     Ok(())
+}
+
+/// 落一条媒体源并返回保存结果。
+///
+/// - 旧库空来源回填：只补 origin_path/指纹，保留 uuid 与旧探测元数据。
+/// - 同一来源且指纹、播放目标、协议均未变：不写库（重扫不重置探测状态）。
+/// - 同一来源被替换或目标改变：原地刷新并复位旧探测信息，uuid 与条目归属不变。
+/// - 其它：追加新源（新 uuid），绝不删除同条目既有来源。
+pub async fn save_source(
+    db: &Db,
+    item_id: i64,
+    source: &SourceDraft,
+    now: &str,
+    matched: Option<ScanSourceRow>,
+) -> Result<SavedSource> {
+    let scanned = source.bind(item_id);
+    if let Some(src) = matched {
+        if src.origin_path.is_none() {
+            backfill_origin(db, src.id, &source.origin, now).await?;
+            return Ok(SavedSource {
+                media_source_id: src.id,
+                reused: true,
+            });
+        }
+        let same_origin =
+            src.origin_mtime_ns == source.origin.mtime_ns && src.origin_size == source.origin.size;
+        let same_target = src.protocol == scanned.target.protocol
+            && src.path.as_deref() == scanned.target.path.as_deref()
+            && src.remote_path.as_deref() == scanned.target.remote_path.as_deref();
+        if same_origin && same_target {
+            return Ok(SavedSource {
+                media_source_id: src.id,
+                reused: true,
+            });
+        }
+        refresh_source(db, src.id, &scanned, now).await?;
+        return Ok(SavedSource {
+            media_source_id: src.id,
+            reused: false,
+        });
+    }
+    let uuid = uuid::Uuid::new_v4().to_string();
+    let media_source_id = insert_source(db, &scanned, &uuid, now).await?;
+    Ok(SavedSource {
+        media_source_id,
+        reused: false,
+    })
 }
 
 /// 同库按有效 provider id 匹配电影：tmdb → imdb → tvdb（空串忽略）。
@@ -364,17 +503,21 @@ fn conflicting_ids(current: Option<&str>, candidate: Option<&str>) -> bool {
     }
 }
 
-/// 新建电影条目并落年份与 provider id，返回本次真实自增 id。
-pub async fn insert_movie(
-    db: &Db,
+/// 在给定执行器上插入电影条目并确定性取回本次自增 id。
+async fn insert_movie_row<'e, E>(
+    executor: E,
+    dialect: Dialect,
     library_id: i64,
-    identity: &MovieIdentity,
-    now: &str,
-) -> Result<i64> {
+    identity: &'e MovieIdentity,
+    now: &'e str,
+) -> Result<i64>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Any>,
+{
     let year = identity.year.map(i64::from);
     insert::insert_returning_id(
-        db.pool(),
-        db.dialect(),
+        executor,
+        dialect,
         "INSERT INTO item (type, parent_id, library_id, scrape_status, title, production_year, \
          tmdb_id, imdb_id, tvdb_id, created_at, updated_at) \
          VALUES ('movie', NULL, $1, 'pending', $2, $3, $4, $5, $6, $7, $8) RETURNING id",
@@ -394,6 +537,33 @@ pub async fn insert_movie(
     )
     .await
     .context("插入 movie item 失败")
+}
+
+/// 新建电影与首个媒体源：调用前须完成扫描文件 IO，两条 INSERT 在同一事务内提交。
+///
+/// 传入的 `source` 尚未绑定条目；事务先取得本次电影 id，再以该 id 插入首源并生成新
+/// uuid。任一 INSERT 或提交失败都返回错误并整体回滚，不留下没有媒体源的电影。
+pub async fn insert_movie_with_source(
+    db: &Db,
+    library_id: i64,
+    identity: &MovieIdentity,
+    source: &SourceDraft,
+    now: &str,
+) -> Result<NewMovieImport> {
+    let uuid = uuid::Uuid::new_v4().to_string();
+    let mut tx = db
+        .pool()
+        .begin()
+        .await
+        .context("开启新电影与首源事务失败")?;
+    let item_id = insert_movie_row(&mut *tx, db.dialect(), library_id, identity, now).await?;
+    let media_source_id =
+        insert_source_row(&mut *tx, db.dialect(), &source.bind(item_id), &uuid, now).await?;
+    tx.commit().await.context("提交新电影与首源事务失败")?;
+    Ok(NewMovieImport {
+        item_id,
+        media_source_id,
+    })
 }
 
 /// 仅补写电影缺失的 provider id / 年份（COALESCE，不覆盖已有 NFO/刮削值）。
@@ -418,6 +588,251 @@ pub async fn fill_movie_identity(db: &Db, item_id: i64, identity: &MovieIdentity
     .execute(db.pool())
     .await
     .context("补写电影 provider/年份失败")?;
+    Ok(())
+}
+
+/// 创建或获取 season/episode 子条目记录（parent_id 自引用树）。
+///
+/// 唯一键：
+/// - season: (parent_id, season_number)
+/// - episode: (parent_id, episode_number)
+///
+/// 返回 `(id, 是否本次新建)`。已有集仅在 `refresh_title`（存在明确本地 NFO 标题）
+/// 时才更新标题，避免无 NFO 重扫覆盖已刮削标题；其它类型标题保持不动。
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_item(
+    db: &Db,
+    library_id: i64,
+    item_type: &str,
+    parent_id: Option<i64>,
+    title: &str,
+    season_number: Option<i64>,
+    episode_number: Option<i64>,
+    refresh_title: bool,
+) -> Result<(i64, bool)> {
+    let now = emrs_core::emby::format_time_now();
+
+    // 查询已有行（按 type 区分唯一键）
+    let existing: Option<i64> = match item_type {
+        "season" => {
+            sqlx::query_scalar(
+                "SELECT id FROM item WHERE parent_id = ? AND type = 'season' \
+                 AND season_number = ? LIMIT 1",
+            )
+            .bind(parent_id.unwrap_or(0))
+            .bind(season_number.unwrap_or(0))
+            .fetch_optional(db.pool())
+            .await?
+        }
+        "episode" => {
+            sqlx::query_scalar(
+                "SELECT id FROM item WHERE parent_id = ? AND type = 'episode' \
+                 AND episode_number = ? LIMIT 1",
+            )
+            .bind(parent_id.unwrap_or(0))
+            .bind(episode_number.unwrap_or(0))
+            .fetch_optional(db.pool())
+            .await?
+        }
+        _ => None,
+    };
+
+    if let Some(id) = existing {
+        // 仅明确本地 NFO 提供标题时才更新已有集标题。
+        if item_type == "episode" && refresh_title {
+            sqlx::query("UPDATE item SET title = ?, updated_at = ? WHERE id = ?")
+                .bind(title)
+                .bind(&now)
+                .bind(id)
+                .execute(db.pool())
+                .await?;
+        }
+        Ok((id, false))
+    } else {
+        let id = insert::insert_returning_id(
+            db.pool(),
+            db.dialect(),
+            "INSERT INTO item (type, parent_id, library_id, scrape_status, title, \
+             season_number, episode_number, created_at, updated_at) \
+             VALUES ($1, $2, $3, 'pending', $4, $5, $6, $7, $8) RETURNING id",
+            "INSERT INTO item (type, parent_id, library_id, scrape_status, title, \
+             season_number, episode_number, created_at, updated_at) \
+             VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?)",
+            |q| {
+                q.bind(item_type)
+                    .bind(parent_id)
+                    .bind(library_id)
+                    .bind(title)
+                    .bind(season_number)
+                    .bind(episode_number)
+                    .bind(&now)
+                    .bind(&now)
+            },
+        )
+        .await
+        .context("插入 item 失败")?;
+        Ok((id, true))
+    }
+}
+
+/// 创建或获取 series 条目,以剧集磁盘目录 `source_dir` 为稳定身份锚。
+///
+/// series.title 会被 Scrape 改写为 TMDB 标题,不能作跨扫描去重键;而剧集在磁盘上的
+/// 目录对同一剧稳定、且新增一集文件仍落在同目录下。匹配顺序:
+/// 1. 按 (library_id, type='series', source_dir) 命中 → 复用;
+/// 2. 未命中再按 title 命中(兼容 source_dir 引入前的历史 NULL 行)→ 回填 source_dir 后复用;
+/// 3. 都未命中 → 新建并写入 source_dir。
+///
+/// 注:并发重复由外层 SCAN_MUTEX 串行化 + SELECT-then-INSERT 保证(schema 无唯一约束兜底)。
+pub async fn upsert_series_item(
+    db: &Db,
+    library_id: i64,
+    series_name: &str,
+    series_dir: &str,
+) -> Result<i64> {
+    let now = emrs_core::emby::format_time_now();
+
+    if let Some(id) = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM item WHERE library_id = ? AND type = 'series' AND source_dir = ? LIMIT 1",
+    )
+    .bind(library_id)
+    .bind(series_dir)
+    .fetch_optional(db.pool())
+    .await?
+    {
+        return Ok(id);
+    }
+
+    // 兼容历史行:source_dir 列引入前建的 series 该列为 NULL,按 title 命中则回填并复用。
+    if let Some(id) = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM item WHERE library_id = ? AND type = 'series' \
+         AND source_dir IS NULL AND title = ? LIMIT 1",
+    )
+    .bind(library_id)
+    .bind(series_name)
+    .fetch_optional(db.pool())
+    .await?
+    {
+        sqlx::query("UPDATE item SET source_dir = ?, updated_at = ? WHERE id = ?")
+            .bind(series_dir)
+            .bind(&now)
+            .bind(id)
+            .execute(db.pool())
+            .await
+            .context("回填 series source_dir 失败")?;
+        return Ok(id);
+    }
+
+    let id = insert::insert_returning_id(
+        db.pool(),
+        db.dialect(),
+        "INSERT INTO item (type, parent_id, library_id, scrape_status, title, \
+         source_dir, created_at, updated_at) \
+         VALUES ('series', NULL, $1, 'pending', $2, $3, $4, $5) RETURNING id",
+        "INSERT INTO item (type, parent_id, library_id, scrape_status, title, \
+         source_dir, created_at, updated_at) \
+         VALUES ('series', NULL, ?, 'pending', ?, ?, ?, ?)",
+        |q| {
+            q.bind(library_id)
+                .bind(series_name)
+                .bind(series_dir)
+                .bind(&now)
+                .bind(&now)
+        },
+    )
+    .await
+    .context("插入 series item 失败")?;
+    Ok(id)
+}
+
+/// 合并更新 item 元数据（COALESCE 语义：仅填充非空字段，不覆盖已有值）。
+///
+/// `metadata.runtime` 是 NFO 分钟数，落库前换算为秒；数据库错误向上返回，由扫描
+/// 调用方决定是否降级。
+pub async fn update_item_meta(db: &Db, id: i64, metadata: &ItemMetadata<'_>) -> Result<()> {
+    let now = emrs_core::emby::format_time_now();
+    // NFO `<runtime>` 是分钟，DB 约定存秒（×60，与 TMDB 刮削路径一致）。
+    let runtime_secs = metadata.runtime.map(|m| m * 60);
+    let sort = crate::scanner::sort_title(metadata.title);
+    sqlx::query(
+        "UPDATE item SET \
+         description = COALESCE(?, description), \
+         date_air = COALESCE(?, date_air), \
+         tmdb_id = COALESCE(?, tmdb_id), \
+         imdb_id = COALESCE(?, imdb_id), \
+         tvdb_id = COALESCE(?, tvdb_id), \
+         runtime = COALESCE(?, runtime), \
+         production_year = COALESCE(?, production_year), \
+         sort_title = COALESCE(?, sort_title), \
+         tagline = COALESCE(?, tagline), \
+         status = COALESCE(?, status), \
+         official_rating = COALESCE(?, official_rating), \
+         community_rating = COALESCE(?, community_rating), \
+         updated_at = ? WHERE id = ?",
+    )
+    .bind(metadata.description)
+    .bind(metadata.date_air)
+    .bind(metadata.tmdb_id)
+    .bind(metadata.imdb_id)
+    .bind(metadata.tvdb_id)
+    .bind(runtime_secs)
+    .bind(metadata.year.map(i64::from))
+    .bind(sort.as_str())
+    .bind(metadata.tagline)
+    .bind(metadata.status)
+    .bind(metadata.official_rating)
+    .bind(metadata.community_rating)
+    .bind(&now)
+    .bind(id)
+    .execute(db.pool())
+    .await
+    .context("更新 item 元数据失败")?;
+    Ok(())
+}
+
+/// 幂等写入外挂字幕：同 `media_source_id` + `path` 已存在时只同步强制标记。
+pub async fn upsert_external_subtitle(
+    db: &Db,
+    media_source_id: i64,
+    codec: &str,
+    display_title: &str,
+    is_forced: bool,
+    path: &str,
+    now: &str,
+) -> Result<()> {
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM external_subtitle WHERE media_source_id = ? AND path = ? LIMIT 1",
+    )
+    .bind(media_source_id)
+    .bind(path)
+    .fetch_optional(db.pool())
+    .await
+    .context("查询外挂字幕失败")?;
+    if let Some(id) = existing {
+        sqlx::query("UPDATE external_subtitle SET is_forced = ?, updated_at = ? WHERE id = ?")
+            .bind(is_forced as i64)
+            .bind(now)
+            .bind(id)
+            .execute(db.pool())
+            .await
+            .context("更新外挂字幕强制标记失败")?;
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO external_subtitle (media_source_id, codec, display_title, \
+         is_forced, path, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(media_source_id)
+    .bind(codec)
+    .bind(display_title)
+    .bind(is_forced as i64)
+    .bind(path)
+    .bind(now)
+    .bind(now)
+    .execute(db.pool())
+    .await
+    .context("插入外挂字幕失败")?;
     Ok(())
 }
 

@@ -8,7 +8,7 @@ use serde::de::{self, Visitor};
 
 use crate::emby;
 use crate::state::AppState;
-use emrs_infra::stores::ItemsStore;
+use emrs_infra::stores::item_store;
 
 // ---------------------------------------------------------------------------
 // 宽松反序列化
@@ -378,7 +378,7 @@ pub fn parse_item_ids(raw: &str) -> Option<Vec<i64>> {
 /// 避免往无外键约束的 user_item_data 写悬空行。
 pub async fn resolve_item_id(st: &AppState, raw_id: &str) -> Option<i64> {
     let id = parse_id(raw_id)?;
-    let exists = ItemsStore::item_exists(&st.db, id).await.ok()?;
+    let exists = item_store::item_exists(&st.db, id).await.ok()?;
     exists.then_some(id)
 }
 

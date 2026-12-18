@@ -1,6 +1,6 @@
 //! Resume（继续观看）「同剧只一条 · 时间 anchor 往后取首个未看可播集」的集成测试。
 //!
-//! 回归验证 `item_store::list_resume` 的新语义：
+//! 回归验证 `item_store::list_resume_page` 的新语义：
 //! - 每剧代表集 = 该剧「时间最近播放集（anchor，`play_count>0` 中 `updated_at` 最大）」往后、
 //!   集序 `(season_number, episode_number) >=` anchor 的第一个「未看且非虚拟」集；
 //! - anchor 未看完 → 续 anchor（带进度）；anchor 看完 → 顺延下一未开播集（位置 0）；
@@ -11,7 +11,7 @@
 //! 所有时间用显式 ISO 字符串（字典序==时间序），保证 anchor 确定。
 
 use emrs_core::config::StorageConfig;
-use emrs_infra::stores::{ItemsStore, ResumeEntry};
+use emrs_infra::stores::{ResumeEntry, image_store, item_store};
 use emrs_server::emby::ResumeCardJson;
 
 fn tmp_sqlite_dsn(tag: &str) -> String {
@@ -246,9 +246,10 @@ async fn anchor_by_time_not_episode_number() {
     in_progress(&db, e1, 500_000_000, "2026-01-01T00:00:01.000Z").await; // 更早
     in_progress(&db, e3, 300_000_000, "2026-01-01T00:00:09.000Z").await; // 时间最近 = anchor
 
-    let rows = ItemsStore::list_resume(&db, USER, None, None, 50, 0)
+    let rows = item_store::list_resume_page(&db, USER, None, None, 50, 0)
         .await
-        .unwrap();
+        .unwrap()
+        .items;
     assert_eq!(
         ids(&rows),
         vec![e3],
@@ -272,9 +273,10 @@ async fn finished_anchor_advances_to_next_unwatched() {
 
     done(&db, e1, "2026-01-01T00:00:05.000Z").await; // anchor 看完
 
-    let rows = ItemsStore::list_resume(&db, USER, None, None, 50, 0)
+    let rows = item_store::list_resume_page(&db, USER, None, None, 50, 0)
         .await
-        .unwrap();
+        .unwrap()
+        .items;
     assert_eq!(ids(&rows), vec![e2]);
     let r = &rows[0];
     assert_eq!(r.play_ms, 0, "从未开播 → 从头");
@@ -292,9 +294,10 @@ async fn all_watched_series_excluded() {
     done(&db, e1, "2026-01-01T00:00:01.000Z").await;
     done(&db, e2, "2026-01-01T00:00:02.000Z").await; // anchor=E02，其后无未看集
 
-    let rows = ItemsStore::list_resume(&db, USER, None, None, 50, 0)
+    let rows = item_store::list_resume_page(&db, USER, None, None, 50, 0)
         .await
-        .unwrap();
+        .unwrap()
+        .items;
     assert!(rows.is_empty(), "全看完的剧不应出现");
 }
 
@@ -309,9 +312,10 @@ async fn skips_virtual_episode() {
     let e3 = mk_ep(&db, lib, season, "D03", 1, 3, false).await;
     done(&db, e1, "2026-01-01T00:00:05.000Z").await; // anchor 看完
 
-    let rows = ItemsStore::list_resume(&db, USER, None, None, 50, 0)
+    let rows = item_store::list_resume_page(&db, USER, None, None, 50, 0)
         .await
-        .unwrap();
+        .unwrap()
+        .items;
     assert_eq!(ids(&rows), vec![e3], "应跳过虚拟 D02 取 D03");
     assert!(!ids(&rows).contains(&e2v));
 }
@@ -325,9 +329,10 @@ async fn never_started_series_excluded() {
     let _e1 = mk_ep(&db, lib, season, "E01", 1, 1, false).await; // 只有文件，无播放记录
     ins_media(&db, _e1, "ue01", 1000).await;
 
-    let rows = ItemsStore::list_resume(&db, USER, None, None, 50, 0)
+    let rows = item_store::list_resume_page(&db, USER, None, None, 50, 0)
         .await
-        .unwrap();
+        .unwrap()
+        .items;
     assert!(rows.is_empty(), "没开播过的剧不应进继续观看");
 }
 
@@ -342,9 +347,10 @@ async fn movie_in_progress_only() {
     in_progress(&db, m_open, 30_000_000, "2026-01-01T00:00:01.000Z").await;
     done(&db, m_done, "2026-01-01T00:00:02.000Z").await;
 
-    let rows = ItemsStore::list_resume(&db, USER, None, None, 50, 0)
+    let rows = item_store::list_resume_page(&db, USER, None, None, 50, 0)
         .await
-        .unwrap();
+        .unwrap()
+        .items;
     assert_eq!(ids(&rows), vec![m_open]);
     let r = &rows[0];
     assert_eq!(r.item_type, "Movie");
@@ -374,19 +380,22 @@ async fn dedup_then_sort_then_paginate() {
     }
 
     // 全量：三条，按 anchor 时间倒序 = [C, B, A]。
-    let all = ItemsStore::list_resume(&db, USER, None, None, 50, 0)
+    let all = item_store::list_resume_page(&db, USER, None, None, 50, 0)
         .await
-        .unwrap();
+        .unwrap()
+        .items;
     assert_eq!(ids(&all), vec![rep[2], rep[1], rep[0]], "去重后按时间倒序");
 
     // 第 1 页 2 条 = [C, B]；第 2 页 = [A]。
-    let p1 = ItemsStore::list_resume(&db, USER, None, None, 2, 0)
+    let p1 = item_store::list_resume_page(&db, USER, None, None, 2, 0)
         .await
-        .unwrap();
+        .unwrap()
+        .items;
     assert_eq!(ids(&p1), vec![rep[2], rep[1]]);
-    let p2 = ItemsStore::list_resume(&db, USER, None, None, 2, 2)
+    let p2 = item_store::list_resume_page(&db, USER, None, None, 2, 2)
         .await
-        .unwrap();
+        .unwrap()
+        .items;
     assert_eq!(ids(&p2), vec![rep[0]]);
 }
 
@@ -404,10 +413,11 @@ async fn resume_card_images_own_only_no_fallback() {
     ins_image(&db, series, "logo").await;
     let own = ins_image(&db, e1, "primary").await;
 
-    let rows = ItemsStore::list_resume(&db, USER, None, None, 50, 0)
+    let rows = item_store::list_resume_page(&db, USER, None, None, 50, 0)
         .await
-        .unwrap();
-    let primary = ItemsStore::image_primary_batch(&db, &ids(&rows))
+        .unwrap()
+        .items;
+    let primary = image_store::image_primary_batch(&db, &ids(&rows))
         .await
         .unwrap();
     let card = serde_json::to_value(ResumeCardJson::from_row(
@@ -462,9 +472,10 @@ async fn parent_id_filter() {
 
     // 全量：3 条（ep_a, movie, ep_b）。
     let all = sorted(
-        ItemsStore::list_resume(&db, USER, None, None, 50, 0)
+        item_store::list_resume_page(&db, USER, None, None, 50, 0)
             .await
-            .unwrap(),
+            .unwrap()
+            .items,
     );
     assert_eq!(all, {
         let mut v = vec![ep_a, ep_b, movie];
@@ -474,9 +485,10 @@ async fn parent_id_filter() {
 
     // 按库 L1：只 ep_a + movie。
     let by_l1 = sorted(
-        ItemsStore::list_resume(&db, USER, Some(l1), None, 50, 0)
+        item_store::list_resume_page(&db, USER, Some(l1), None, 50, 0)
             .await
-            .unwrap(),
+            .unwrap()
+            .items,
     );
     assert_eq!(by_l1, {
         let mut v = vec![ep_a, movie];
@@ -486,33 +498,37 @@ async fn parent_id_filter() {
 
     // 按库 L2：只 ep_b。
     let by_l2 = sorted(
-        ItemsStore::list_resume(&db, USER, Some(l2), None, 50, 0)
+        item_store::list_resume_page(&db, USER, Some(l2), None, 50, 0)
             .await
-            .unwrap(),
+            .unwrap()
+            .items,
     );
     assert_eq!(by_l2, vec![ep_b]);
 
     // 按剧集下钻（ParentId=series_a）：只 ep_a，电影排除。
     let by_series = sorted(
-        ItemsStore::list_resume(&db, USER, None, Some(series_a), 50, 0)
+        item_store::list_resume_page(&db, USER, None, Some(series_a), 50, 0)
             .await
-            .unwrap(),
+            .unwrap()
+            .items,
     );
     assert_eq!(by_series, vec![ep_a]);
 
     // 按季下钻（ParentId=season_a）：命中 ep_a 的 season_id。
     let by_season = sorted(
-        ItemsStore::list_resume(&db, USER, None, Some(season_a), 50, 0)
+        item_store::list_resume_page(&db, USER, None, Some(season_a), 50, 0)
             .await
-            .unwrap(),
+            .unwrap()
+            .items,
     );
     assert_eq!(by_season, vec![ep_a]);
 
     // 无匹配剧集（series_b 下只有 ep_b，在 L2）：验证隔离。
     let by_series_b = sorted(
-        ItemsStore::list_resume(&db, USER, None, Some(series_b), 50, 0)
+        item_store::list_resume_page(&db, USER, None, Some(series_b), 50, 0)
             .await
-            .unwrap(),
+            .unwrap()
+            .items,
     );
     assert_eq!(by_series_b, vec![ep_b]);
 }
@@ -540,9 +556,10 @@ async fn frontier_top_k_skips_no_rep_series() {
         }
     }
     // limit=2：跳过 T0/T1（无代表），返回 [T2 代表, T3 代表]（recency 降序的前两个有代表集者）。
-    let rows = ItemsStore::list_resume(&db, USER, None, None, 2, 0)
+    let rows = item_store::list_resume_page(&db, USER, None, None, 2, 0)
         .await
-        .unwrap();
+        .unwrap()
+        .items;
     assert_eq!(
         ids(&rows),
         vec![reps[0], reps[1]],
@@ -550,9 +567,10 @@ async fn frontier_top_k_skips_no_rep_series() {
     );
 
     // start=2：第三有代表集者 T4。
-    let p2 = ItemsStore::list_resume(&db, USER, None, None, 2, 2)
+    let p2 = item_store::list_resume_page(&db, USER, None, None, 2, 2)
         .await
-        .unwrap();
+        .unwrap()
+        .items;
     assert_eq!(ids(&p2), vec![reps[2]], "跨页仍从有代表集的剧续");
 }
 
@@ -567,15 +585,18 @@ async fn favorite_after_play_does_not_move_series_anchor() {
     historical_play(&db, e1, PLAY_EARLY, FAVORITE_LATER, true).await;
     historical_play(&db, e3, PLAY_LATE, PLAY_LATE, false).await;
 
-    let resume = ItemsStore::list_resume(&db, USER, None, None, 50, 0)
+    let resume = item_store::list_resume_page(&db, USER, None, None, 50, 0)
         .await
-        .unwrap();
-    let next = ItemsStore::list_next_up(&db, USER, None, 50, 0)
+        .unwrap()
+        .items;
+    let next = item_store::list_next_up_page(&db, USER, None, 50, 0)
         .await
-        .unwrap();
-    let series_next = ItemsStore::list_next_up(&db, USER, Some(series), 50, 0)
+        .unwrap()
+        .items;
+    let series_next = item_store::list_next_up_page(&db, USER, Some(series), 50, 0)
         .await
-        .unwrap();
+        .unwrap()
+        .items;
     let next_ids: Vec<i64> = next.iter().map(|r| r.id).collect();
     let series_next_ids: Vec<i64> = series_next.iter().map(|r| r.id).collect();
     assert_eq!(
@@ -595,9 +616,10 @@ async fn favorite_after_play_does_not_reorder_resume_movies() {
     historical_play(&db, old, PLAY_EARLY, FAVORITE_LATER, true).await;
     historical_play(&db, recent, PLAY_LATE, PLAY_LATE, false).await;
 
-    let rows = ItemsStore::list_resume(&db, USER, None, None, 50, 0)
+    let rows = item_store::list_resume_page(&db, USER, None, None, 50, 0)
         .await
-        .unwrap();
+        .unwrap()
+        .items;
     assert_eq!(
         ids(&rows),
         vec![recent, old],
@@ -630,13 +652,13 @@ async fn page_totals_and_bounds_after_dedup() {
     let movie = ins(&db, "movie", lib, None, "总数电影", None, None, false).await;
     in_progress(&db, movie, 100_000_000, "2026-01-01T00:00:01.000Z").await;
 
-    let p1 = ItemsStore::list_resume_page(&db, USER, None, None, 1, 0)
+    let p1 = item_store::list_resume_page(&db, USER, None, None, 1, 0)
         .await
         .unwrap();
-    let p2 = ItemsStore::list_resume_page(&db, USER, None, None, 1, 1)
+    let p2 = item_store::list_resume_page(&db, USER, None, None, 1, 1)
         .await
         .unwrap();
-    let p3 = ItemsStore::list_resume_page(&db, USER, None, None, 1, 2)
+    let p3 = item_store::list_resume_page(&db, USER, None, None, 1, 2)
         .await
         .unwrap();
     assert_eq!(
@@ -655,28 +677,28 @@ async fn page_totals_and_bounds_after_dedup() {
         "同时间第二页稳定续取另一条，不重不漏"
     );
     assert_eq!(ids(&p3.items), vec![movie]);
-    let empty = ItemsStore::list_resume_page(&db, USER, None, None, 10, 99)
+    let empty = item_store::list_resume_page(&db, USER, None, None, 10, 99)
         .await
         .unwrap();
     assert!(empty.items.is_empty());
     assert_eq!(empty.total, 3, "空页仍返回去重后的准确总数");
-    let neg = ItemsStore::list_resume_page(&db, USER, None, None, 1, -5)
+    let neg = item_store::list_resume_page(&db, USER, None, None, 1, -5)
         .await
         .unwrap();
     assert_eq!(ids(&neg.items), vec![reps[1]], "负起点按 0 处理");
-    let huge = ItemsStore::list_resume_page(&db, USER, None, None, 10, i64::MAX)
+    let huge = item_store::list_resume_page(&db, USER, None, None, 10, i64::MAX)
         .await
         .unwrap();
     assert!(huge.items.is_empty());
     assert_eq!(huge.total, 3, "极大偏移不溢出且保留总数");
 
-    let n1 = ItemsStore::list_next_up_page(&db, USER, None, 1, 0)
+    let n1 = item_store::list_next_up_page(&db, USER, None, 1, 0)
         .await
         .unwrap();
-    let n2 = ItemsStore::list_next_up_page(&db, USER, None, 1, 1)
+    let n2 = item_store::list_next_up_page(&db, USER, None, 1, 1)
         .await
         .unwrap();
-    let n3 = ItemsStore::list_next_up_page(&db, USER, None, 10, 99)
+    let n3 = item_store::list_next_up_page(&db, USER, None, 10, 99)
         .await
         .unwrap();
     assert_eq!(
@@ -693,17 +715,17 @@ async fn page_totals_and_bounds_after_dedup() {
         vec![reps[0]]
     );
     assert!(n3.items.is_empty(), "NextUp 空页仍保留 total");
-    let nhuge = ItemsStore::list_next_up_page(&db, USER, None, 10, i64::MAX)
+    let nhuge = item_store::list_next_up_page(&db, USER, None, 10, i64::MAX)
         .await
         .unwrap();
     assert!(nhuge.items.is_empty());
     assert_eq!(nhuge.total, 2);
-    let scoped = ItemsStore::list_next_up_page(&db, USER, Some(series_ids[0]), 10, 99)
+    let scoped = item_store::list_next_up_page(&db, USER, Some(series_ids[0]), 10, 99)
         .await
         .unwrap();
     assert!(scoped.items.is_empty());
     assert_eq!(scoped.total, 1, "NextUp 按剧下钻空页仍返回该剧候选总数");
-    let scoped_first = ItemsStore::list_next_up_page(&db, USER, Some(series_ids[0]), 1, 0)
+    let scoped_first = item_store::list_next_up_page(&db, USER, Some(series_ids[0]), 1, 0)
         .await
         .unwrap();
     assert_eq!((scoped_first.total, scoped_first.items[0].id), (1, reps[0]));

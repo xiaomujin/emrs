@@ -2,8 +2,7 @@
 //!
 //! 模块：
 //! - [`db`]：sqlx Any 统一池 + 三方言迁移（migrations/ 编译期内嵌）
-//! - [`stores`]：媒体库 Store 层（行类型 + SQL 读写唯一属主）
-//! - [`auth_store`]：AuthStore（DB 侧 user/auth_token/auth_login_event 查询）
+//! - [`stores`]：媒体库 Store 层（行类型 + 各领域 SQL 读写唯一属主，含 [`stores::auth_store`]）
 //! - [`cache`]：`Cache` trait 的 memory/redis/valkey 实现 + 双层门面 + 工厂
 //! - [`cloud`]：内置 http 直链驱动 + 默认注册表构造
 //! - [`http_client`]：统一出网（`Outbound` / `HttpClient`）
@@ -13,7 +12,6 @@
 //! - [`block_cache`]：磁盘分块缓存（热点区间加速，filetime 淘汰）
 //! - [`test_support`]：集成测试共用工具（测试专用，生产路径不引用）
 
-pub mod auth_store;
 pub mod block_cache;
 pub mod cache;
 pub mod cloud;

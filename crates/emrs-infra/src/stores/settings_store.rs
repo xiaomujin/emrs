@@ -1,7 +1,7 @@
 //! `app_setting` 表的唯一属主：运行时键值配置的读写。
 //!
-//! 全仓仅此模块直接触碰 `app_setting` 表（I1 单一写者）。对外经
-//! [`crate::stores::ItemsStore`] 门面暴露（`get_setting` / `set_setting` / `list_settings`）。
+//! 全仓仅此模块直接触碰 `app_setting` 表（I1 单一写者），对外提供
+//! `get_setting` / `set_setting` / `list_settings`。
 
 use crate::db::Db;
 

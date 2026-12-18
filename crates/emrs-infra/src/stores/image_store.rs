@@ -62,6 +62,22 @@ pub async fn get_image_path(
     Ok(row)
 }
 
+/// 按图片行 id 直查 `path_url`：图片端点 `?tag=img-{id}` 的唯一查询入口。
+///
+/// 行不存在或 `path_url` 为 NULL 时返回 `Ok(None)`；空串由调用方按未命中处理。
+///
+/// # Errors
+///
+/// 数据库查询失败时返回错误。
+pub async fn get_image_url_by_id(db: &Db, image_id: i64) -> Result<Option<String>> {
+    sqlx::query_scalar::<_, Option<String>>("SELECT path_url FROM item_image WHERE id = ?")
+        .bind(image_id)
+        .fetch_optional(db.pool())
+        .await
+        .context("按 id 查询图片 URL")
+        .map(Option::flatten)
+}
+
 /// 批量查询多个 item 各类型图片的行 id（Primary / Backdrop / Logo / Thumb / Banner），避免列表端点 N+1。
 ///
 /// 一次 `IN (...)` 查询拿回 `parent_id → ImageTypeIds`（仅统计 `path_url` 非空的图片，

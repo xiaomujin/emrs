@@ -18,7 +18,7 @@ use axum::routing::{get, post};
 use emrs_core::auth::AuthContext;
 use emrs_core::playback::progress::{reached_completion, ticks_to_ms};
 use emrs_core::query::{ItemQuery, ItemType};
-use emrs_infra::stores::{ItemsStore, PlaybackStore};
+use emrs_infra::stores::{image_store, item_store, media_store, user_data_store};
 use emrs_service::activity::{Activity, ActivityKey};
 
 use crate::emby::SessionListEntryDto;
@@ -55,7 +55,7 @@ async fn no_content() -> impl IntoResponse {
 }
 
 /// GET /Sessions：当前用户在当前设备上的活跃播放会话（NowPlayingItem + PlaybackPositionTicks）。
-/// 用内存 [`Activity`] 的条目 id 集合经 [`ItemsStore::query_items`] 精确批取电影/单集：
+/// 用内存 [`Activity`] 的条目 id 集合经 [`item_store::query_items`] 精确批取电影/单集：
 /// 只有收到过 `Playing` / `Progress` 且尚未 `Stopped` / 未过期的条目才算会话；
 /// 刚开播（0 进度）也显示，不再受历史未看完清单的 `LIMIT 20` 与正进度条件影响。
 /// 最多返回 20 条，截断发生在按活动 id 匹配之后。
@@ -81,7 +81,7 @@ async fn sessions(
         limit: 20,
         ..Default::default()
     };
-    let items = match ItemsStore::query_items(&st.db, &query).await {
+    let items = match item_store::query_items(&st.db, &query).await {
         Ok(result) => result.items,
         Err(e) => {
             tracing::error!(error = %e, "sessions query failed");
@@ -99,7 +99,7 @@ async fn sessions(
             ids.push(sid);
         }
     }
-    let flags = ItemsStore::image_ids_batch(&st.db, &ids)
+    let flags = image_store::image_ids_batch(&st.db, &ids)
         .await
         .unwrap_or_default();
     let sessions: Vec<SessionListEntryDto> = items
@@ -141,7 +141,7 @@ async fn report_playing(
     let Some(target_id) = resolve_item_id(&st, &item_id).await else {
         return StatusCode::NO_CONTENT.into_response();
     };
-    if let Err(e) = PlaybackStore::mark_started(&st.db, ctx.user_id, target_id).await {
+    if let Err(e) = user_data_store::mark_started(&st.db, ctx.user_id, target_id).await {
         tracing::error!(error = %e, "mark_started failed");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
@@ -208,7 +208,7 @@ async fn report_progress(
     };
 
     if let Err(e) =
-        PlaybackStore::upsert_progress(&st.db, ctx.user_id, target_id, play_ms, false).await
+        user_data_store::upsert_progress(&st.db, ctx.user_id, target_id, play_ms, false).await
     {
         tracing::error!(error = %e, "report_progress failed");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -259,7 +259,7 @@ async fn report_stopped(
         })
         .unwrap_or(0);
     if runtime_ticks <= 0
-        && let Ok(Some(media)) = ItemsStore::get_playback_info(&st.db, target_id).await
+        && let Ok(Some(media)) = media_store::get_playback_info(&st.db, target_id).await
         && let Some(secs) = media.file_second
     {
         runtime_ticks = secs.saturating_mul(10_000_000);
@@ -268,7 +268,7 @@ async fn report_stopped(
     let is_complete = reached_completion(position_ticks, runtime_ticks);
 
     if let Err(e) =
-        PlaybackStore::upsert_progress(&st.db, ctx.user_id, target_id, play_ms, is_complete).await
+        user_data_store::upsert_progress(&st.db, ctx.user_id, target_id, play_ms, is_complete).await
     {
         tracing::error!(error = %e, "report_stopped failed");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();

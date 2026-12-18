@@ -6,7 +6,7 @@
 
 use emrs_core::config::StorageConfig;
 use emrs_infra::stores::taxonomy_store::PersonBrief;
-use emrs_infra::stores::{ItemRow, ItemsStore};
+use emrs_infra::stores::{ItemRow, taxonomy_store};
 use emrs_server::emby::{ItemImageFlags, item_to_json};
 
 fn tmp_sqlite_dsn(tag: &str) -> String {
@@ -107,7 +107,9 @@ async fn people_primary_image_flag() {
             .unwrap();
 
     // taxonomy_batch：有头像 → 图片行 id；无头像 → None
-    let tax = ItemsStore::taxonomy_batch(&db, &[item_id]).await.unwrap();
+    let tax = taxonomy_store::taxonomy_batch(&db, &[item_id])
+        .await
+        .unwrap();
     let t = tax.get(&item_id).expect("item 应有 taxonomy");
     assert_eq!(t.people.len(), 2);
     let by_name = |n: &str| t.people.iter().find(|p| p.name == n).unwrap();

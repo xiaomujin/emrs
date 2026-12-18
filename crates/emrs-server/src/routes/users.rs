@@ -15,7 +15,7 @@ use axum::routing::{get, post};
 use serde_json::Value;
 
 use emrs_core::auth::random_token;
-use emrs_infra::auth_store::AuthStore;
+use emrs_infra::stores::auth_store::AuthStore;
 
 use crate::middleware::device_from_parts;
 use crate::state::AppState;

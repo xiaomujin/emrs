@@ -6,7 +6,7 @@
 //! 2. 分页 `limit/start` 跨库过滤后仍正确切片。
 
 use emrs_core::config::StorageConfig;
-use emrs_infra::stores::ItemsStore;
+use emrs_infra::stores::taxonomy_store;
 
 fn tmp_sqlite_dsn(tag: &str) -> String {
     let dir = emrs_infra::test_support::temp_dir(&format!("taxo-{tag}"));
@@ -173,13 +173,15 @@ async fn genres_library_filter_dedups_and_isolates() {
     let db = setup_db("genres").await;
     let (lib_a, _lib_b) = seed_two_libraries(&db).await;
 
-    let r = ItemsStore::list_genres(&db, Some(lib_a), 100, 0)
+    let r = taxonomy_store::list_genres(&db, Some(lib_a), 100, 0)
         .await
         .unwrap();
     assert_eq!(r.total, 1, "A 库只应有「科幻」一条");
     assert_eq!(titles(&r.items), vec!["科幻".to_string()]);
 
-    let all = ItemsStore::list_genres(&db, None, 100, 0).await.unwrap();
+    let all = taxonomy_store::list_genres(&db, None, 100, 0)
+        .await
+        .unwrap();
     assert_eq!(all.total, 2);
     assert_eq!(
         titles(&all.items),
@@ -192,7 +194,7 @@ async fn persons_library_filter_dedups_and_isolates() {
     let db = setup_db("persons").await;
     let (lib_a, _lib_b) = seed_two_libraries(&db).await;
 
-    let r = ItemsStore::list_persons(&db, Some(lib_a), 100, 0)
+    let r = taxonomy_store::list_persons(&db, Some(lib_a), 100, 0)
         .await
         .unwrap();
     assert_eq!(r.total, 1, "A 库只应有「张三」一条（两部片共享去重）");
@@ -204,17 +206,19 @@ async fn studios_library_filter_pagination() {
     let db = setup_db("studios").await;
     let (lib_a, _lib_b) = seed_two_libraries(&db).await;
 
-    let r = ItemsStore::list_studios(&db, Some(lib_a), 100, 0)
+    let r = taxonomy_store::list_studios(&db, Some(lib_a), 100, 0)
         .await
         .unwrap();
     assert_eq!(r.total, 1, "A 库只应有「东宝」（两部片共享去重）");
     assert_eq!(titles(&r.items), vec!["东宝".to_string()]);
 
-    let all = ItemsStore::list_studios(&db, None, 100, 0).await.unwrap();
+    let all = taxonomy_store::list_studios(&db, None, 100, 0)
+        .await
+        .unwrap();
     assert_eq!(all.total, 2);
     // 分页切片：limit=1 两页拼出全量且不重叠
-    let p0 = ItemsStore::list_studios(&db, None, 1, 0).await.unwrap();
-    let p1 = ItemsStore::list_studios(&db, None, 1, 1).await.unwrap();
+    let p0 = taxonomy_store::list_studios(&db, None, 1, 0).await.unwrap();
+    let p1 = taxonomy_store::list_studios(&db, None, 1, 1).await.unwrap();
     assert_eq!(titles(&p0.items), vec!["东宝".to_string()]);
     assert_eq!(titles(&p1.items), vec!["华纳".to_string()]);
 }
@@ -224,13 +228,13 @@ async fn years_library_filter() {
     let db = setup_db("years").await;
     let (lib_a, _lib_b) = seed_two_libraries(&db).await;
 
-    let r = ItemsStore::list_years(&db, Some(lib_a), 100, 0)
+    let r = taxonomy_store::list_years(&db, Some(lib_a), 100, 0)
         .await
         .unwrap();
     assert_eq!(r.total, 1, "A 库只有 2021 年");
     assert_eq!(titles(&r.items), vec!["2021".to_string()]);
 
-    let all = ItemsStore::list_years(&db, None, 100, 0).await.unwrap();
+    let all = taxonomy_store::list_years(&db, None, 100, 0).await.unwrap();
     assert_eq!(
         titles(&all.items),
         vec!["2019".to_string(), "2021".to_string()]
@@ -242,13 +246,13 @@ async fn official_ratings_library_filter_csv_split() {
     let db = setup_db("ratings").await;
     let (lib_a, _lib_b) = seed_two_libraries(&db).await;
 
-    let r = ItemsStore::list_official_ratings(&db, Some(lib_a), 100, 0)
+    let r = taxonomy_store::list_official_ratings(&db, Some(lib_a), 100, 0)
         .await
         .unwrap();
     assert_eq!(r.total, 2, "A 库 CSV 拆分后应有 G / PG-13");
     assert_eq!(titles(&r.items), vec!["G".to_string(), "PG-13".to_string()]);
 
-    let all = ItemsStore::list_official_ratings(&db, None, 100, 0)
+    let all = taxonomy_store::list_official_ratings(&db, None, 100, 0)
         .await
         .unwrap();
     assert_eq!(all.total, 3, "全库应有 G / PG-13 / R");

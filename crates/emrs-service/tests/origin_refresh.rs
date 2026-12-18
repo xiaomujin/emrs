@@ -7,9 +7,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use emrs_core::config::StorageConfig;
+use emrs_core::query::{ItemQuery, ItemType};
 use emrs_infra::db::Db;
 use emrs_infra::scanner::{Scanner, normalize_canonical_path};
-use emrs_infra::stores::{ItemsStore, MediaSourceRow, PlaybackStore};
+use emrs_infra::stores::{MediaSourceRow, item_store, media_store, user_data_store};
 
 const USER: i64 = 1;
 const STREAM: &str = r#"[{"stream_type":"Video","codec":"h264","width":1920,"height":1080}]"#;
@@ -49,8 +50,17 @@ async fn scan(db: &Arc<Db>, lib: &Path) {
 }
 /// 通过公开电影列表按标题取得条目 id。
 async fn movie(db: &Db, title: &str) -> i64 {
-    let call = ItemsStore::list_movies(db, USER, 50, 0);
-    let listed = call.await.unwrap();
+    let listed = item_store::query_items(
+        db,
+        &ItemQuery {
+            user_id: USER,
+            item_types: vec![ItemType::Movie],
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     let found = listed.items.into_iter().find(|m| m.title == title);
     found.unwrap_or_else(|| panic!("未找到电影: {title}")).id
 }
@@ -63,7 +73,7 @@ struct Origin {
 }
 /// 通过公开 Store 取条目唯一媒体源，并读取该源的探测状态与来源指纹列。
 async fn source(db: &Db, item: i64) -> (MediaSourceRow, Origin) {
-    let mut rows = ItemsStore::list_media_sources(db, item).await.unwrap();
+    let mut rows = media_store::list_media_sources(db, item).await.unwrap();
     assert_eq!(rows.len(), 1, "条目应只有一个媒体源");
     let src = rows.remove(0);
     let q = sqlx::query_as(ORIGIN_SQL).bind(src.media_id.unwrap());
@@ -100,8 +110,17 @@ async fn checked_source(db: &Db, item: i64, uuid: &str, path: &Path) -> (MediaSo
 }
 /// 断言重扫后仍只有原条目，且标题能定位到同一 item_id。
 async fn assert_reused(db: &Db, title: &str, item: i64) {
-    let call = ItemsStore::list_movies(db, USER, 50, 0);
-    let listed = call.await.unwrap();
+    let listed = item_store::query_items(
+        db,
+        &ItemQuery {
+            user_id: USER,
+            item_types: vec![ItemType::Movie],
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(listed.total, 1, "重扫不应新增条目");
     assert_eq!(movie(db, title).await, item, "重扫应复用条目");
 }
@@ -116,7 +135,7 @@ async fn local_replace_refreshes_fingerprint_and_probe() {
     let (src, _) = source(&db, item).await;
     let (id, uuid) = (src.media_id.unwrap(), src.uuid.unwrap());
     probe(&db, id, 4321).await;
-    let call = PlaybackStore::toggle_favorite(&db, USER, item, true);
+    let call = user_data_store::toggle_favorite(&db, USER, item, true);
     call.await.unwrap();
     scan(&db, &lib).await;
     let (src, o) = source(&db, item).await;
@@ -126,7 +145,7 @@ async fn local_replace_refreshes_fingerprint_and_probe() {
     write_at(&path, bytes, 1_700_000_123);
     scan(&db, &lib).await;
     assert_reused(&db, "Refresh", item).await;
-    let call = ItemsStore::get_item(&db, item, USER);
+    let call = item_store::get_item(&db, item, USER);
     let got = call.await.unwrap().unwrap();
     assert_eq!(got.is_favorite, 1, "收藏应保留");
     let (src, o) = source(&db, item).await;

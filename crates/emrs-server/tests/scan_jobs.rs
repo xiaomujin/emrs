@@ -18,6 +18,11 @@ use emrs_server::{AppState, router};
 const API_KEY: &str = "master-key-1";
 
 async fn test_state() -> AppState {
+    test_state_with(true, "").await
+}
+
+/// 按流水线开关与 TMDB key 构造隔离测试状态；禁用的流水线不启动消费者。
+async fn test_state_with(pipeline_enabled: bool, tmdb_api_key: &str) -> AppState {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -43,6 +48,9 @@ async fn test_state() -> AppState {
             signing_key: Some("test-signing-key".into()),
             ..Default::default()
         },
+        tmdb: emrs_core::config::TmdbConfig {
+            api_key: tmdb_api_key.into(),
+        },
         ..Config::default()
     };
 
@@ -62,11 +70,16 @@ async fn test_state() -> AppState {
     // 元数据分离后 scan/start 只入队 scan_job，扫描消费依赖流水线——测试内启动
     let pipeline = Arc::new(emrs_service::importer::pipeline::Pipeline::new(
         db.clone(),
-        emrs_core::config::PipelineConfig::default(),
-        String::new(),
+        emrs_core::config::PipelineConfig {
+            enabled: pipeline_enabled,
+            ..Default::default()
+        },
+        tmdb_api_key.to_string(),
         emrs_infra::http_client::Outbound::none(),
     ));
-    pipeline.start();
+    if pipeline_enabled {
+        pipeline.start();
+    }
 
     AppState {
         db: db.clone(),
@@ -427,6 +440,111 @@ async fn scrape_job_lifecycle_without_key() {
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
 
     let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// 强制刮削在流水线禁用且配置了 key 时须快速失败，不能在无人消费的队列上无限等待。
+#[tokio::test]
+async fn forced_scrape_fails_fast_when_pipeline_disabled_with_key() {
+    let state = test_state_with(false, "test-key").await;
+    let token = admin_login(&state).await;
+    let lib_id = emrs_infra::stores::library_store::create_with_paths(
+        &state.db,
+        "刮削禁用库",
+        "movies",
+        &[],
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO item (type, library_id, title, scrape_status, scrape_attempts, tmdb_id) \
+         VALUES ('movie', ?, 'Disabled Force', 'scraped', 3, '550')",
+    )
+    .bind(lib_id)
+    .execute(state.db.pool())
+    .await
+    .unwrap();
+
+    let app = router(state.clone());
+    let (status, body) = admin_call(
+        &app,
+        &token,
+        Request::post("/admin/library/scrape/start")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "library_id": lib_id, "force": true }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "应创建刮削 job：{body}");
+    let job_id = body["job_id"].as_str().unwrap().to_string();
+
+    let path = format!("/admin/library/scrape/{job_id}");
+    let fin = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        poll_job_until(&app, &token, &path),
+    )
+    .await
+    .expect("强制刮削不得无限等待");
+    assert_eq!(fin["status"], "failed", "无消费者时应明确失败：{fin}");
+    assert!(
+        fin["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("媒体流水线已禁用")),
+        "错误应说明流水线禁用：{fin}"
+    );
+
+    let (scrape_status, attempts): (String, i64) =
+        sqlx::query_as("SELECT scrape_status, scrape_attempts FROM item WHERE library_id = ?")
+            .bind(lib_id)
+            .fetch_one(state.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        (scrape_status.as_str(), attempts),
+        ("pending", 0),
+        "force 重置仍应生效"
+    );
+}
+
+/// 挂载点查询失败时，单库详情与缺省监听根必须返回 500，而不是假空结果。
+#[tokio::test]
+async fn admin_path_query_errors_surface_as_500() {
+    let state = test_state().await;
+    let token = admin_login(&state).await;
+    let lib_id = emrs_infra::stores::library_store::create_with_paths(
+        &state.db,
+        "错误传播库",
+        "movies",
+        &[],
+    )
+    .await
+    .unwrap();
+    sqlx::query("DROP TABLE library_path")
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+    let app = router(state);
+
+    let (status, _) = admin_get(&app, &token, &format!("/admin/libraries/{lib_id}")).await;
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "挂载点查询失败不得返回空 paths"
+    );
+    let (status, _) = admin_call(
+        &app,
+        &token,
+        Request::post("/admin/library/watch/start")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "库根查询失败不得伪装为 400 无库"
+    );
 }
 
 /// 以管理端 token 发请求，返回状态码与解析后的 JSON 体（无 JSON 体时为 Null）。

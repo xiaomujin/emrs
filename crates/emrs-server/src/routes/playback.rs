@@ -1,21 +1,23 @@
 //! 播放域：媒体取流入口。跨两个 zone——
 //!
 //! - [`public`]：`GET /s/{ticket}`（短票据播放，JWT 自校验，无需认证头）。
-//! - [`stream`]：`/Videos/{uuid}/{name}`（302 直链 / 本地 Range 长流）+ 字幕，认证但不加 Timeout。
+//! - [`stream`]：`/Videos/{uuid}/{name}`（307 直链 / 本地 Range 长流）+ 字幕，认证但不加 Timeout。
 //!
 //! Timeout 不能覆盖流式端点（防长播被掐断），故 [`stream`] 由 [`crate::app`] 挂在 Timeout 之外。
-//! 本地文件 Range 服务 [`serve_local_file`] 为二者共用。
+//! 两个视频入口各自解析参数与鉴权后共用 `play_media`：查库、路径分派、
+//! 直链解析与本地 Range 服务 [`serve_local_file`] 均只有一份实现。
 
 use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::http::{StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use emrs_core::auth::AuthContext;
 use emrs_core::cloud::CloudRef;
 use emrs_core::playback::{PlayRequest, PlaybackRouter, local_file_path, ticket};
+use emrs_infra::stores::media_store;
 
 use crate::state::AppState;
 
@@ -27,7 +29,7 @@ pub fn public() -> Router<AppState> {
 /// 流式组（认证但不加 Timeout，防长播被 30s 掐断；挂在 [`crate::app`] 的认证层内）。
 pub fn stream() -> Router<AppState> {
     Router::new()
-        // 视频播放（本地 Range 服务 / http 直链 302）
+        // 视频播放（本地 Range 服务 / http 直链 307）
         // `/Videos/{uuid}/{name}` 为 Emby 协议标准路径；小写 `/videos` 别名兼容
         // 部分客户端（如某些 Senplayer 版本）按小写请求的现状，二者指向同一 handler。
         .route("/Videos/{uuid}/{name}", get(play_video).head(play_video))
@@ -57,139 +59,99 @@ async fn ticket_play(
             return StatusCode::FORBIDDEN.into_response();
         }
     };
-    let range = req
-        .headers()
-        .get(header::RANGE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
+    let range = range_header(&req);
 
-    // 2. 查媒体
-    let media = sqlx::query_as::<_, (i64, Option<String>, Option<String>)>(
-        "SELECT id, COALESCE(path, remote_path) AS path_url, \
-                CASE protocol WHEN 'file' THEN 'local' WHEN 'strm' THEN 'strm' ELSE protocol END AS path_type \
-         FROM media_source \
-         WHERE uuid = ? LIMIT 1",
-    )
-    .bind(&claims.uuid)
-    .fetch_optional(st.db.pool())
-    .await;
-
-    match media {
-        Ok(Some((_id, Some(url), Some(typ)))) if typ == "local" => {
-            // 本地视频源：Range 流式服务（206/200）
-            serve_local_file(&url, range.as_deref()).await
-        }
-        Ok(Some((_media_id, Some(url), Some(typ)))) => {
-            let cloud_ref = CloudRef {
-                path_type: typ,
-                path_url: url,
-            };
-            let req = PlayRequest {
-                cloud_ref,
-                user_id: claims.user_id,
-                device_id: None,
-            };
-            let router = PlaybackRouter::new(st.drivers.clone(), st.cache.clone());
-            match router.resolve_direct(&req).await {
-                Ok(Some(direct_url)) => {
-                    axum::response::Redirect::temporary(&direct_url).into_response()
-                }
-                Ok(None) => {
-                    tracing::warn!(
-                        uuid = claims.uuid,
-                        "ticket_play: driver returned no direct url"
-                    );
-                    StatusCode::NOT_FOUND.into_response()
-                }
-                Err(e) => {
-                    tracing::error!(uuid = claims.uuid, error = %e, "ticket_play: resolve failed");
-                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                }
-            }
-        }
-        Ok(Some((_, Some(url), None))) => {
-            // path_type 为 NULL：按 http 直链 302
-            axum::response::Redirect::temporary(&url).into_response()
-        }
-        Ok(Some((_, None, _))) | Ok(None) => {
-            tracing::warn!(uuid = claims.uuid, "ticket_play: media not found");
-            StatusCode::NOT_FOUND.into_response()
-        }
-        Err(e) => {
-            tracing::error!(uuid = claims.uuid, error = %e, "ticket_play: db error");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        }
-    }
+    // 2. 查媒体、分派与取流统一走共享实现（票据入口不携带设备 id）
+    play_media(&st, &claims.uuid, claims.user_id, None, range.as_deref()).await
 }
 
 /// GET|HEAD /Videos/{uuid}/{name}：视频播放。
 ///
 /// - 本地源（path_type='local'）：Range 流式服务（206/200）
-/// - 其余（http/https 直链）：302 到直链（结果写 Cache，TTL 10 分钟）
+/// - 其余（http/https 直链）：307 到直链（结果写 Cache，TTL 10 分钟）
 async fn play_video(
     State(st): State<AppState>,
     axum::Extension(ctx): axum::Extension<AuthContext>,
     Path((uuid, _name)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    let range = req
-        .headers()
+    let range = range_header(&req);
+
+    play_media(
+        &st,
+        &uuid,
+        ctx.user_id,
+        Some(ctx.device.device_id),
+        range.as_deref(),
+    )
+    .await
+}
+
+/// 请求参数解析：读取 `Range` 头（缺失或非可见 ASCII 时视为无 Range）。
+fn range_header(req: &Request) -> Option<String> {
+    req.headers()
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
+        .map(str::to_string)
+}
 
-    let media = sqlx::query_as::<_, (i64, Option<String>, Option<String>)>(
-        "SELECT id, COALESCE(path, remote_path) AS path_url, \
-                CASE protocol WHEN 'file' THEN 'local' WHEN 'strm' THEN 'strm' ELSE protocol END AS path_type \
-         FROM media_source \
-         WHERE uuid = ? LIMIT 1",
-    )
-    .bind(&uuid)
-    .fetch_optional(st.db.pool())
-    .await;
-
-    match media {
-        Ok(Some((_, Some(url), Some(typ)))) if typ == "local" => {
-            // 本地视频源（直扫入库）：Range 流式服务（206/200）
-            serve_local_file(&url, range.as_deref()).await
+/// 媒体验证后的统一取流：按 uuid 查库，再分派本地 Range、驱动直链或原样 http 直链。
+///
+/// 短票据入口与认证 `/Videos` 入口在各自完成参数解析、鉴权后都调用本函数，
+/// 数据库查找、路径类型分派、直链解析（结果由路由器写入缓存）与本地 Range
+/// 响应只有这一份实现。`user_id`/`device_id` 供驱动解析直链使用，票据入口无设备 id。
+async fn play_media(
+    st: &AppState,
+    uuid: &str,
+    user_id: i64,
+    device_id: Option<String>,
+    range: Option<&str>,
+) -> Response {
+    // 1. 查媒体
+    let source = match media_store::find_playback_source(&st.db, uuid).await {
+        Ok(Some(source)) => source,
+        Ok(None) => {
+            tracing::warn!(uuid, "playback: media not found");
+            return StatusCode::NOT_FOUND.into_response();
         }
-        Ok(Some((_, Some(url), Some(typ)))) => {
-            let cloud_ref = CloudRef {
-                path_type: typ,
-                path_url: url,
-            };
+        Err(e) => {
+            tracing::error!(uuid, error = %e, "playback: db error");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let Some(url) = source.path_url else {
+        tracing::warn!(uuid, "playback: media has no url");
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    match source.path_type.as_deref() {
+        // 本地视频源（直扫入库）：Range 流式服务（206/200）
+        Some("local") => serve_local_file(&url, range).await,
+        // 其余有协议类型（如 strm/http）：经驱动解析直链，307 到最终地址
+        Some(path_type) => {
             let play_req = PlayRequest {
-                cloud_ref,
-                user_id: ctx.user_id,
-                device_id: Some(ctx.device.device_id.clone()),
+                cloud_ref: CloudRef {
+                    path_type: path_type.to_string(),
+                    path_url: url,
+                },
+                user_id,
+                device_id,
             };
             let router = PlaybackRouter::new(st.drivers.clone(), st.cache.clone());
             match router.resolve_direct(&play_req).await {
-                Ok(Some(direct_url)) => {
-                    axum::response::Redirect::temporary(&direct_url).into_response()
-                }
+                Ok(Some(direct_url)) => Redirect::temporary(&direct_url).into_response(),
                 Ok(None) => {
-                    tracing::warn!(uuid, "play_video: driver returned no direct url");
+                    tracing::warn!(uuid, "playback: driver returned no direct url");
                     StatusCode::NOT_FOUND.into_response()
                 }
                 Err(e) => {
-                    tracing::error!(uuid, error = %e, "play_video: resolve failed");
+                    tracing::error!(uuid, error = %e, "playback: resolve failed");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
             }
         }
-        Ok(Some((_, Some(url), None))) => {
-            // path_type 为 NULL：无协议标识，按 http 直链 302（webdav 等已不支持）
-            axum::response::Redirect::temporary(&url).into_response()
-        }
-        Ok(Some((_, None, _))) | Ok(None) => {
-            tracing::warn!(uuid, "play_video: media not found or no url");
-            StatusCode::NOT_FOUND.into_response()
-        }
-        Err(e) => {
-            tracing::error!(uuid, error = %e, "play_video: db error");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        }
+        // path_type 为 NULL：无协议标识，按 http 直链 307（webdav 等已不支持）
+        None => Redirect::temporary(&url).into_response(),
     }
 }
 
@@ -328,36 +290,25 @@ fn mime_for(path: &str) -> &'static str {
 
 /// GET /Videos/{uuid}/Subtitles/{index}：外部字幕字节。
 ///
-/// 从 `external_subtitle` 表按 `media_source.uuid` + 内部序号查外部字幕行，
-/// 取其 `path`（本地字幕文件），返回内容。
+/// 按 `media_source.uuid` + 内部序号经 `media_store` 查外部字幕行，
+/// 取其本地文件路径，返回内容。
 async fn play_subtitle(
     State(st): State<AppState>,
     Path((uuid, index)): Path<(String, i32)>,
 ) -> Response {
     // 1. uuid → media_source 自增 id
-    let media_id: Option<i64> =
-        sqlx::query_scalar("SELECT id FROM media_source WHERE uuid = ? LIMIT 1")
-            .bind(&uuid)
-            .fetch_optional(st.db.pool())
-            .await
-            .ok()
-            .flatten();
+    //    与旧实现一致：这一步的查询错误也按未找到处理（404）。
+    let media_id = media_store::find_media_source_id(&st.db, &uuid)
+        .await
+        .ok()
+        .flatten();
     let Some(media_id) = media_id else {
         return StatusCode::NOT_FOUND.into_response();
     };
 
     // 2. 按外部字幕内部序号取行（按 id 升序，0 基；dto.rs 的 DeliveryUrl
     //    `/Videos/{uuid}/Subtitles/{i}` 用同一序号，index 参数即内部序号）。
-    let path = sqlx::query_scalar::<_, String>(
-        "SELECT path FROM external_subtitle \
-         WHERE media_source_id = ? ORDER BY id LIMIT 1 OFFSET ?",
-    )
-    .bind(media_id)
-    .bind(index.max(0))
-    .fetch_optional(st.db.pool())
-    .await;
-
-    match path {
+    match media_store::get_subtitle_path(&st.db, media_id, i64::from(index.max(0))).await {
         Ok(Some(path)) if !path.is_empty() => {
             // 本地字幕文件：Range 流式服务
             serve_local_file(&path, None).await

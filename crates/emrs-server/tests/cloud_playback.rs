@@ -340,3 +340,113 @@ async fn local_range_and_relative_strm() {
         .unwrap();
     assert_local_ranges(&app, &uuid).await;
 }
+
+/// 以 master API key 读取 JSON 响应并断言 200。
+async fn get_json(app: &axum::Router, path: &str) -> serde_json::Value {
+    let res = app.clone().oneshot(auth_get(path, API_KEY)).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK, "GET {path} 应返回 200");
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("GET {path} 非 JSON: {e}"))
+}
+
+/// 多版本外挂字幕：一次批取按来源 id 配对；PlaybackInfo 与详情只带各自来源的字幕，
+/// 字幕端点按内部序号返回对应文件，越界或未知来源仍 404。
+#[tokio::test]
+async fn version_subtitles_batch_and_stream() {
+    let state = test_state().await;
+    let root = fresh_root("subtitles");
+    let lib = root.join("LibSubtitles");
+    let movies = lib.join("Movies");
+    std::fs::create_dir_all(&movies).unwrap();
+    std::fs::write(movies.join("Sub Sample (2026).1080p.mp4"), b"0123456789").unwrap();
+    std::fs::write(movies.join("Sub Sample (2026).1080p.zh.srt"), b"1080p-zh").unwrap();
+    std::fs::write(movies.join("Sub Sample (2026).2160p.mp4"), b"abcdefghij").unwrap();
+    std::fs::write(movies.join("Sub Sample (2026).2160p.en.srt"), b"2160p-en").unwrap();
+    let stats = Importer::new(state.db.clone()).scan(&lib).await.unwrap();
+    assert_eq!(stats.errors, 0, "本地多版本导入不应有错误");
+    assert_eq!(stats.movies, 2, "应导入同一影片的两个版本来源");
+    let (item_id,): (i64,) = sqlx::query_as("SELECT id FROM item WHERE type = 'movie'")
+        .fetch_one(state.db.pool())
+        .await
+        .unwrap();
+    let (item_count, source_count): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM item WHERE type = 'movie'), \
+                (SELECT COUNT(*) FROM media_source WHERE item_id = ?)",
+    )
+    .bind(item_id)
+    .fetch_one(state.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        (item_count, source_count),
+        (1, 2),
+        "两个版本应同属一个影片条目"
+    );
+    let item = format!("i-{item_id}");
+    let app = router(state.clone());
+
+    let playback = get_json(&app, &format!("/Items/{item}/PlaybackInfo")).await;
+    let detail = get_json(&app, &format!("/Users/0/Items/{item}")).await;
+    let playback_sources = playback["MediaSources"].as_array().unwrap();
+    let detail_sources = detail["MediaSources"].as_array().unwrap();
+    let mut streams: Vec<(String, &'static [u8])> = Vec::new();
+    for (label, sources) in [("PlaybackInfo", playback_sources), ("详情", detail_sources)] {
+        assert_eq!(sources.len(), 2, "{label} 应返回两个版本");
+        for source in sources {
+            let uuid = source["Id"].as_str().unwrap();
+            let name = source["Name"].as_str().unwrap();
+            let (expected_sub, expected_body): (&str, &'static [u8]) = if name.contains("1080p") {
+                (".zh.srt", b"1080p-zh")
+            } else {
+                assert!(name.contains("2160p"), "来源名应含版本标记: {name}");
+                (".en.srt", b"2160p-en")
+            };
+            let subs: Vec<_> = source["MediaStreams"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|stream| stream["Type"] == "Subtitle")
+                .collect();
+            assert_eq!(subs.len(), 1, "{name} 只应带自己的外挂字幕: {subs:?}");
+            let sub = subs[0];
+            assert_eq!(sub["IsExternal"], true);
+            assert_eq!(sub["DeliveryUrl"], format!("/Videos/{uuid}/Subtitles/0"));
+            assert!(
+                sub["Path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with(expected_sub)),
+                "{name} 应配对 {expected_sub}，实际 Path={}",
+                sub["Path"]
+            );
+            if label == "PlaybackInfo" {
+                streams.push((uuid.to_string(), expected_body));
+            }
+        }
+    }
+
+    // 两个来源各自独立取字幕：内部序号 0 返回自己的文件字节，越界为 404。
+    for (uuid, expected_body) in streams {
+        let res = app
+            .clone()
+            .oneshot(auth_get(&format!("/Videos/{uuid}/Subtitles/0"), API_KEY))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{uuid} 字幕应 200");
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], expected_body, "{uuid} 应返回自己的字幕字节");
+        let res = app
+            .clone()
+            .oneshot(auth_get(&format!("/Videos/{uuid}/Subtitles/1"), API_KEY))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "越界字幕序号应 404");
+    }
+    let res = app
+        .oneshot(auth_get(
+            "/Videos/00000000-0000-4000-8000-000000000000/Subtitles/0",
+            API_KEY,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND, "未知来源字幕应 404");
+}

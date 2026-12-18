@@ -2,7 +2,7 @@
 //!
 //! 新表 `user_item_data` 统一旧 `user_video_record` + `favorites`，唯一键
 //! `(user_id, item_id)`。本模块以统一 `item_id` 粒度操作（movie/series/episode
-//! 均为 item.id），路由层 `PlaybackStore` 门面直接透传。
+//! 均为 item.id），供路由与业务层直接调用。
 //!
 //! UPSERT 策略：三方言兼容的"先查后 upsert"——SQLite `INSERT OR IGNORE` +
 //! `UPDATE`，MySQL/PG 走 `INSERT ... ON CONFLICT` / `ON DUPLICATE KEY` 由

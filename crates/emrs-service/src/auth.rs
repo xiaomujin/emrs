@@ -5,8 +5,8 @@
 use tracing::error;
 
 use emrs_core::auth::{DeviceInfo, LoginEvent, random_token, verify_password};
-use emrs_infra::auth_store::AuthStore;
 use emrs_infra::db::Db;
+use emrs_infra::stores::auth_store::AuthStore;
 
 /// 管理员登录成功结果（token 为明文，仅此一次返回）。
 #[derive(Debug, Clone)]
