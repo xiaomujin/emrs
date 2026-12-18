@@ -1,6 +1,6 @@
 # EMRS 开发指南
 
-EMRS 是 Rust 编写的自托管 Emby 兼容媒体服务器（edition 2024，最低 Rust **1.88**，由 Cargo `rust-version` 声明）。
+EMRS 是 Rust 编写的自托管 Emby 兼容媒体服务器（edition 2024，最低 Rust **1.100**，由 Cargo `rust-version` 声明）。
 
 ## 构建与检查
 
@@ -14,7 +14,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 
 - Clippy 零警告；测试全部通过、无回归。普通测试中的 ignored 项不计作通过。
 - 新增/修改的函数写中文文档注释；移动代码保留原注释。
-- `.github/workflows/ci.yml` 在 Ubuntu、Windows 的 stable 上跑构建、测试和严格 Clippy，另以 Rust 1.88 全目标 `cargo check` 验证最低工具链。发布工作流仍是 `.github/workflows/release.yml`，两者独立。
+- `.github/workflows/ci.yml` 在 Ubuntu、Windows 的 stable 上跑构建、测试和严格 Clippy，另以 Rust 1.100 全目标 `cargo check` 验证最低工具链。发布工作流仍是 `.github/workflows/release.yml`，两者独立。
 
 ## 数据库与测试
 

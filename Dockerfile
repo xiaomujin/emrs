@@ -1,10 +1,10 @@
 # syntax=docker/dockerfile:1
 
 # ---------- 构建阶段 ----------
-FROM rust:1.98-bookworm AS builder
+FROM rust:1.100-bookworm AS builder
 
-# 最低支持 Rust 1.88（Cargo.toml 的 rust-version；CI 以 1.88 检查全目标）。
-# 这里固定使用 1.98 作为发布镜像工具链，两者都满足锁定依赖要求。
+# 最低支持 Rust 1.100（Cargo.toml 的 rust-version；CI 以 1.100 检查全目标）。
+# 发布镜像固定使用同一版本的 Rust 工具链，满足锁定依赖要求。
 # SQLite 由 sqlx 内嵌编译（libsqlite3-sys/bundled），TLS 走纯 Rust（ring），
 # 无需系统 libsqlite3；rust 官方镜像已自带 C 工具链。
 

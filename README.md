@@ -140,7 +140,7 @@ chmod +x emrs-v0.1.0-x86_64-unknown-linux-musl
 
 ## 开发、构建与测试
 
-最低支持 **Rust 1.88**（由 `Cargo.toml` 的 `rust-version` 声明，CI 另用 1.88 全目标检查）。本地在仓库根目录执行，依赖锁文件已提交：
+最低支持 **Rust 1.100**（由 `Cargo.toml` 的 `rust-version` 声明，CI 另用 1.100 全目标检查）。本地在仓库根目录执行，依赖锁文件已提交：
 
 ```bash
 cargo build --workspace --locked
