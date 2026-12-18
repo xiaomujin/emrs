@@ -35,6 +35,10 @@ async fn setup_db(dsn: &str) -> emrs_infra::db::Db {
 }
 
 const USER: i64 = 1;
+/// 固定历史时间：早播、晚播、收藏把 `updated_at` 推后。
+const PLAY_EARLY: &str = "2026-01-01T00:00:01.000Z";
+const PLAY_LATE: &str = "2026-01-01T00:00:09.000Z";
+const FAVORITE_LATER: &str = "2026-01-01T00:00:20.000Z";
 
 /// 插入一个 item（type/library/parent/title + 季号/集号 + 是否虚拟），返回 id。
 #[allow(clippy::too_many_arguments)]
@@ -130,6 +134,28 @@ async fn in_progress(db: &emrs_infra::db::Db, item_id: i64, ticks: i64, ts: &str
 /// 已看完（played=1, play_count=1）。
 async fn done(db: &emrs_infra::db::Db, item_id: i64, ts: &str) {
     uid(db, item_id, 1, 1, 999_000_000, ts).await;
+}
+
+/// 历史旧数据：`played_at` 为真实最后播放时间，`updated_at` 可被后续收藏推后。
+async fn historical_play(
+    db: &emrs_infra::db::Db,
+    item_id: i64,
+    played_at: &str,
+    updated_at: &str,
+    favorite: bool,
+) {
+    uid(db, item_id, 0, 1, 500_000_000, updated_at).await;
+    sqlx::query(
+        "UPDATE user_item_data SET last_played_date = ?, is_favorite = ? \
+         WHERE user_id = ? AND item_id = ?",
+    )
+    .bind(played_at)
+    .bind(favorite as i64)
+    .bind(USER)
+    .bind(item_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
 }
 
 async fn ins_image(db: &emrs_infra::db::Db, parent_id: i64, image_type: &str) -> i64 {
@@ -528,4 +554,157 @@ async fn frontier_top_k_skips_no_rep_series() {
         .await
         .unwrap();
     assert_eq!(ids(&p2), vec![reps[2]], "跨页仍从有代表集的剧续");
+}
+
+/// 收藏推后 `updated_at` 不应改变剧集代表集：Resume 与 NextUp 都应续最后播放的 E03。
+#[tokio::test]
+async fn favorite_after_play_does_not_move_series_anchor() {
+    let db = setup_db(&tmp_sqlite_dsn("favorite_anchor")).await;
+    let lib = new_library(&db, "L9").await;
+    let (series, season) = mk_show(&db, lib, "剧G").await;
+    let e1 = mk_ep(&db, lib, season, "G01", 1, 1, false).await;
+    let e3 = mk_ep(&db, lib, season, "G03", 1, 3, false).await;
+    historical_play(&db, e1, PLAY_EARLY, FAVORITE_LATER, true).await;
+    historical_play(&db, e3, PLAY_LATE, PLAY_LATE, false).await;
+
+    let resume = ItemsStore::list_resume(&db, USER, None, None, 50, 0)
+        .await
+        .unwrap();
+    let next = ItemsStore::list_next_up(&db, USER, None, 50, 0)
+        .await
+        .unwrap();
+    let series_next = ItemsStore::list_next_up(&db, USER, Some(series), 50, 0)
+        .await
+        .unwrap();
+    let next_ids: Vec<i64> = next.iter().map(|r| r.id).collect();
+    let series_next_ids: Vec<i64> = series_next.iter().map(|r| r.id).collect();
+    assert_eq!(
+        (ids(&resume), next_ids, series_next_ids),
+        (vec![e3], vec![e3], vec![e3]),
+        "Resume、NextUp 全量及按剧下钻都应按最后播放时间续 E03"
+    );
+}
+
+/// 电影续播顺序按最后播放时间倒序，收藏推后的 `updated_at` 不能把旧片排到前面。
+#[tokio::test]
+async fn favorite_after_play_does_not_reorder_resume_movies() {
+    let db = setup_db(&tmp_sqlite_dsn("favorite_movies")).await;
+    let lib = new_library(&db, "L10").await;
+    let old = ins(&db, "movie", lib, None, "电影·先播", None, None, false).await;
+    let recent = ins(&db, "movie", lib, None, "电影·后播", None, None, false).await;
+    historical_play(&db, old, PLAY_EARLY, FAVORITE_LATER, true).await;
+    historical_play(&db, recent, PLAY_LATE, PLAY_LATE, false).await;
+
+    let rows = ItemsStore::list_resume(&db, USER, None, None, 50, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        ids(&rows),
+        vec![recent, old],
+        "电影应按最后播放时间倒序，收藏后的 updated_at 不参与排序"
+    );
+    assert!(rows.iter().all(|r| r.item_type == "Movie"));
+}
+
+/// 分页总数在去重后统计：空页、负起点与极大偏移仍返回准确 total，同时间跨页稳定。
+#[tokio::test]
+async fn page_totals_and_bounds_after_dedup() {
+    let db = setup_db(&tmp_sqlite_dsn("totals")).await;
+    let lib = new_library(&db, "L11").await;
+    let mut reps = Vec::new();
+    let mut series_ids = Vec::new();
+    for (name, ts) in [
+        ("总数A", "2026-01-01T00:00:02.000Z"),
+        ("总数B", "2026-01-01T00:00:02.000Z"),
+    ] {
+        let (series, season) = mk_show(&db, lib, name).await;
+        series_ids.push(series);
+        let e1 = mk_ep(&db, lib, season, &format!("{name}01"), 1, 1, false).await;
+        let e2 = mk_ep(&db, lib, season, &format!("{name}02"), 1, 2, false).await;
+        done(&db, e1, ts).await;
+        reps.push(e2);
+    }
+    let (_, done_season) = mk_show(&db, lib, "总数C").await;
+    let c1 = mk_ep(&db, lib, done_season, "总数C01", 1, 1, false).await;
+    done(&db, c1, "2026-01-01T00:00:03.000Z").await;
+    let movie = ins(&db, "movie", lib, None, "总数电影", None, None, false).await;
+    in_progress(&db, movie, 100_000_000, "2026-01-01T00:00:01.000Z").await;
+
+    let p1 = ItemsStore::list_resume_page(&db, USER, None, None, 1, 0)
+        .await
+        .unwrap();
+    let p2 = ItemsStore::list_resume_page(&db, USER, None, None, 1, 1)
+        .await
+        .unwrap();
+    let p3 = ItemsStore::list_resume_page(&db, USER, None, None, 1, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        (p1.total, p2.total, p3.total),
+        (3, 3, 3),
+        "去重后总数应为两剧代表 + 一部电影"
+    );
+    assert_eq!(
+        ids(&p1.items),
+        vec![reps[1]],
+        "同时间按 id 倒序，第一页取较大 id"
+    );
+    assert_eq!(
+        ids(&p2.items),
+        vec![reps[0]],
+        "同时间第二页稳定续取另一条，不重不漏"
+    );
+    assert_eq!(ids(&p3.items), vec![movie]);
+    let empty = ItemsStore::list_resume_page(&db, USER, None, None, 10, 99)
+        .await
+        .unwrap();
+    assert!(empty.items.is_empty());
+    assert_eq!(empty.total, 3, "空页仍返回去重后的准确总数");
+    let neg = ItemsStore::list_resume_page(&db, USER, None, None, 1, -5)
+        .await
+        .unwrap();
+    assert_eq!(ids(&neg.items), vec![reps[1]], "负起点按 0 处理");
+    let huge = ItemsStore::list_resume_page(&db, USER, None, None, 10, i64::MAX)
+        .await
+        .unwrap();
+    assert!(huge.items.is_empty());
+    assert_eq!(huge.total, 3, "极大偏移不溢出且保留总数");
+
+    let n1 = ItemsStore::list_next_up_page(&db, USER, None, 1, 0)
+        .await
+        .unwrap();
+    let n2 = ItemsStore::list_next_up_page(&db, USER, None, 1, 1)
+        .await
+        .unwrap();
+    let n3 = ItemsStore::list_next_up_page(&db, USER, None, 10, 99)
+        .await
+        .unwrap();
+    assert_eq!(
+        (n1.total, n2.total, n3.total),
+        (2, 2, 2),
+        "NextUp total 为去重后的剧数"
+    );
+    assert_eq!(
+        n1.items.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![reps[1]]
+    );
+    assert_eq!(
+        n2.items.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![reps[0]]
+    );
+    assert!(n3.items.is_empty(), "NextUp 空页仍保留 total");
+    let nhuge = ItemsStore::list_next_up_page(&db, USER, None, 10, i64::MAX)
+        .await
+        .unwrap();
+    assert!(nhuge.items.is_empty());
+    assert_eq!(nhuge.total, 2);
+    let scoped = ItemsStore::list_next_up_page(&db, USER, Some(series_ids[0]), 10, 99)
+        .await
+        .unwrap();
+    assert!(scoped.items.is_empty());
+    assert_eq!(scoped.total, 1, "NextUp 按剧下钻空页仍返回该剧候选总数");
+    let scoped_first = ItemsStore::list_next_up_page(&db, USER, Some(series_ids[0]), 1, 0)
+        .await
+        .unwrap();
+    assert_eq!((scoped_first.total, scoped_first.items[0].id), (1, reps[0]));
 }

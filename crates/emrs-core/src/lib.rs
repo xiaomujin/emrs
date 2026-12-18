@@ -9,6 +9,7 @@
 //! - [`emby`]：[`emby_proto`] 门面 re-export
 //! - [`cloud`]：CloudDriver trait + DriverRegistry（内置驱动实现在 emrs-infra）
 //! - [`playback`]：PlaybackRouter（直链解析 + 缓存）/ ticket / block_cache
+//! - [`query`]：Items 列表统一查询模型（类型/过滤/排序/分页归一化）
 
 pub mod auth;
 pub mod cache;
@@ -16,4 +17,5 @@ pub mod cloud;
 pub mod config;
 pub mod emby;
 pub mod playback;
+pub mod query;
 pub mod scan;

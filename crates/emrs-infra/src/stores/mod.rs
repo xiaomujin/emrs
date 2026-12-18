@@ -29,6 +29,7 @@ pub use library_store::{COLLECTION_TYPES, is_valid_collection_type};
 pub use media_store::StreamInfo;
 
 use crate::db::Db;
+use emrs_core::query::ItemQuery;
 
 /// 媒体库视图（Emby `/Users/{id}/Views` 的 CollectionFolder 数据源）。
 ///
@@ -107,7 +108,7 @@ pub struct ItemsResult {
 
 /// Resume（继续观看）精简行：只含 `/Users/{uid}/Items/Resume` 卡片实际消费的字段。
 ///
-/// 由 [`item_store::list_resume`] 通过「两表筛选 + 三次单表 `IN` 批取」在应用层组装，
+/// 由 [`item_store::list_resume_page`] 先定出当页代表集 / 电影 id，再批取组装，
 /// 不复用胖 [`ItemRow`]（省掉 description/container/path/taxonomy 等 Resume 用不到的列）。
 #[derive(Debug, Clone)]
 pub struct ResumeEntry {
@@ -135,6 +136,13 @@ pub struct ResumeEntry {
     pub tmdb_id: Option<String>,
     pub imdb_id: Option<String>,
     pub tvdb_id: Option<String>,
+}
+
+/// Resume 分页结果：`total` 为去重合并后的完整条数（分页前）。
+#[derive(Debug, Clone)]
+pub struct ResumeResult {
+    pub items: Vec<ResumeEntry>,
+    pub total: i64,
 }
 
 /// PlaybackInfo 媒体源行。
@@ -216,47 +224,9 @@ impl ItemsStore {
         item_store::list_series_by_library(db, user_id, library_id, limit, start).await
     }
 
-    /// Movie/Series 统一查询（搜索 + 排序 + 已看过滤 + 库过滤）。
-    #[allow(clippy::too_many_arguments)]
-    pub async fn list_movies_series(
-        db: &Db,
-        user_id: i64,
-        library_id: Option<i64>,
-        search_term: Option<&str>,
-        item_types: &[&str],
-        is_played: Option<bool>,
-        tags: Option<&str>,
-        sort_by: Option<&str>,
-        sort_order: Option<&str>,
-        limit: i64,
-        start: i64,
-    ) -> anyhow::Result<ItemsResult> {
-        item_store::list_movies_series(
-            db,
-            user_id,
-            library_id,
-            search_term,
-            item_types,
-            is_played,
-            tags,
-            sort_by,
-            sort_order,
-            limit,
-            start,
-        )
-        .await
-    }
-
-    /// 按 Genre 过滤 Items（`GenreIds` 参数，genre 主页）。
-    pub async fn list_items_by_genre(
-        db: &Db,
-        user_id: i64,
-        genre_ids: &[i64],
-        item_types: &[&str],
-        limit: i64,
-        start: i64,
-    ) -> anyhow::Result<ItemsResult> {
-        item_store::list_items_by_genre(db, user_id, genre_ids, item_types, limit, start).await
+    /// 统一条目列表查询：所有过滤条件取交集，COUNT 与分页行共用条件与参数。
+    pub async fn query_items(db: &Db, query: &ItemQuery) -> anyhow::Result<ItemsResult> {
+        item_store::query_items(db, query).await
     }
 
     pub async fn list_libraries(db: &Db) -> anyhow::Result<Vec<LibraryView>> {
@@ -300,7 +270,23 @@ impl ItemsStore {
         limit: i64,
         start: i64,
     ) -> anyhow::Result<Vec<ResumeEntry>> {
-        item_store::list_resume(db, user_id, library_id, parent_item, limit, start).await
+        Ok(
+            item_store::list_resume_page(db, user_id, library_id, parent_item, limit, start)
+                .await?
+                .items,
+        )
+    }
+
+    /// Resume 分页查询：同时返回分页前（去重合并后）的总数，空页仍保留准确 total。
+    pub async fn list_resume_page(
+        db: &Db,
+        user_id: i64,
+        library_id: Option<i64>,
+        parent_item: Option<i64>,
+        limit: i64,
+        start: i64,
+    ) -> anyhow::Result<ResumeResult> {
+        item_store::list_resume_page(db, user_id, library_id, parent_item, limit, start).await
     }
 
     /// `/Sessions` 数据源：进行中播放的 item。
@@ -324,7 +310,22 @@ impl ItemsStore {
         limit: i64,
         start: i64,
     ) -> anyhow::Result<Vec<ItemRow>> {
-        item_store::list_next_up(db, user_id, series_id, limit, start).await
+        Ok(
+            item_store::list_next_up_page(db, user_id, series_id, limit, start)
+                .await?
+                .items,
+        )
+    }
+
+    /// NextUp 分页查询：同时返回分页前（去重后）的总数，空页仍保留准确 total。
+    pub async fn list_next_up_page(
+        db: &Db,
+        user_id: i64,
+        series_id: Option<i64>,
+        limit: i64,
+        start: i64,
+    ) -> anyhow::Result<ItemsResult> {
+        item_store::list_next_up_page(db, user_id, series_id, limit, start).await
     }
 
     pub async fn list_seasons(db: &Db, series_id: i64) -> anyhow::Result<Vec<ItemRow>> {
@@ -376,15 +377,6 @@ impl ItemsStore {
         user_id: i64,
     ) -> anyhow::Result<std::collections::HashMap<i64, (i64, i64, Option<i64>)>> {
         item_store::child_counts_batch(db, items, user_id).await
-    }
-
-    /// 按指定 item id 集合过滤（`ListItemIds` 参数，BoxSet/合集内容）。
-    pub async fn list_items_by_ids(
-        db: &Db,
-        user_id: i64,
-        item_ids: &[i64],
-    ) -> anyhow::Result<ItemsResult> {
-        item_store::list_items_by_ids(db, user_id, item_ids).await
     }
 
     pub async fn get_playback_info(
@@ -468,18 +460,6 @@ impl ItemsStore {
         taxonomy_store::get_person(db, id).await
     }
 
-    /// 按 People 过滤 Items（`PersonIds` 参数，person 主页）。
-    pub async fn list_items_by_person(
-        db: &Db,
-        user_id: i64,
-        person_ids: &[i64],
-        item_types: &[&str],
-        limit: i64,
-        start: i64,
-    ) -> anyhow::Result<ItemsResult> {
-        item_store::list_items_by_person(db, user_id, person_ids, item_types, limit, start).await
-    }
-
     /// 查询所有 Tags（`/Tags` 端点数据源）。
     /// 查询所有 Tags（`/Tags` 端点数据源）：`tag` 规范表（刮削时 TMDB keywords 写入）。
     pub async fn list_tags(db: &Db) -> anyhow::Result<Vec<String>> {
@@ -495,18 +475,6 @@ impl ItemsStore {
         start: i64,
     ) -> anyhow::Result<ItemsResult> {
         taxonomy_store::list_studios(db, library_id, limit, start).await
-    }
-
-    /// 按 Studio 过滤 Items（`StudioIds` 参数，studio 主页）。
-    pub async fn list_items_by_studio(
-        db: &Db,
-        user_id: i64,
-        studio_ids: &[i64],
-        item_types: &[&str],
-        limit: i64,
-        start: i64,
-    ) -> anyhow::Result<ItemsResult> {
-        item_store::list_items_by_studio(db, user_id, studio_ids, item_types, limit, start).await
     }
 
     /// `/Items/{id}/Similar`：相似推荐（按共同 genre 数降序，回退同库）。

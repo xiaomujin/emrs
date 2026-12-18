@@ -323,9 +323,23 @@ pub fn parse_person_id(raw: &str) -> Option<i64> {
     }
 }
 
-/// 解析逗号分隔的 PersonIds（`p-24,p-25`），过滤非法项；全非法返回空 vec。
-pub fn parse_person_ids(raw: &str) -> Vec<i64> {
-    raw.split(',').filter_map(parse_person_id).collect()
+/// 解析逗号分隔的带前缀 ID 集合。
+///
+/// 空项被忽略；任一项不合法、或整个参数不含有效 ID 时返回 `None`，
+/// 让显式非法过滤转为空结果而绝不退化全量。
+fn parse_prefixed_id_list(raw: &str, parse: fn(&str) -> Option<i64>) -> Option<Vec<i64>> {
+    let ids: Vec<i64> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(parse)
+        .collect::<Option<Vec<_>>>()?;
+    (!ids.is_empty()).then_some(ids)
+}
+
+/// 解析逗号分隔的 PersonIds（`p-24,p-25`）；任一项非法或为空返回 `None`。
+pub fn parse_person_ids(raw: &str) -> Option<Vec<i64>> {
+    parse_prefixed_id_list(raw, parse_person_id)
 }
 
 /// 解析 StudioId（`s-{id}`）为 studio.id；裸数字/其他前缀返回 None。
@@ -336,11 +350,9 @@ fn parse_studio_id(raw: &str) -> Option<i64> {
     }
 }
 
-/// 解析逗号分隔的 StudioIds（`s-5,s-6`），过滤非法项；全非法返回空 vec。
-pub fn parse_studio_ids(raw: &str) -> Vec<i64> {
-    raw.split(',')
-        .filter_map(|s| parse_studio_id(s.trim()))
-        .collect()
+/// 解析逗号分隔的 StudioIds（`s-5,s-6`）；任一项非法或为空返回 `None`。
+pub fn parse_studio_ids(raw: &str) -> Option<Vec<i64>> {
+    parse_prefixed_id_list(raw, parse_studio_id)
 }
 
 /// 解析 GenreId（`g-{id}`）为 genre.id；裸数字/其他前缀返回 None。
@@ -351,16 +363,14 @@ fn parse_genre_id(raw: &str) -> Option<i64> {
     }
 }
 
-/// 解析逗号分隔的 GenreIds（`g-5,g-6`），过滤非法项；全非法返回空 vec。
-pub fn parse_genre_ids(raw: &str) -> Vec<i64> {
-    raw.split(',')
-        .filter_map(|s| parse_genre_id(s.trim()))
-        .collect()
+/// 解析逗号分隔的 GenreIds（`g-5,g-6`）；任一项非法或为空返回 `None`。
+pub fn parse_genre_ids(raw: &str) -> Option<Vec<i64>> {
+    parse_prefixed_id_list(raw, parse_genre_id)
 }
 
-/// 解析逗号分隔的 ItemIds（`i-5,i-6`，`ListItemIds` 参数），过滤非法项。
-pub fn parse_item_ids(raw: &str) -> Vec<i64> {
-    raw.split(',').filter_map(|s| parse_id(s.trim())).collect()
+/// 解析逗号分隔的 ItemIds（`i-5,i-6`，`ListItemIds`/`Ids` 参数）；任一项非法或为空返回 `None`。
+pub fn parse_item_ids(raw: &str) -> Option<Vec<i64>> {
+    parse_prefixed_id_list(raw, parse_id)
 }
 
 /// 解析 ItemId 为已校验存在的 item.id（movie/series/season/episode 统一粒度）。
@@ -457,34 +467,35 @@ mod tests {
 
     #[test]
     fn parse_person_ids_multiple() {
-        assert_eq!(parse_person_ids("p-24,p-25"), vec![24, 25]);
-        assert_eq!(parse_person_ids("p-24,abc,7"), vec![24], "裸 7 被过滤");
-        assert_eq!(parse_person_ids(""), Vec::<i64>::new());
+        assert_eq!(parse_person_ids("p-24,p-25"), Some(vec![24, 25]));
+        assert_eq!(
+            parse_person_ids("p-24,abc,7"),
+            None,
+            "显式非法项不得被静默丢弃"
+        );
+        assert_eq!(parse_person_ids("p-24,"), Some(vec![24]), "空项忽略");
+        assert_eq!(parse_person_ids(""), None);
     }
 
     #[test]
     fn parse_genre_ids_strict() {
-        assert_eq!(parse_genre_ids("g-5,g-6"), vec![5, 6]);
-        assert_eq!(parse_genre_ids("5,6"), Vec::<i64>::new(), "裸数字不再兼容");
-        assert_eq!(parse_genre_ids("g-5,abc,g-7"), vec![5, 7]);
-        assert_eq!(parse_genre_ids(""), Vec::<i64>::new());
+        assert_eq!(parse_genre_ids("g-5,g-6"), Some(vec![5, 6]));
+        assert_eq!(parse_genre_ids("5,6"), None, "裸数字不再兼容");
+        assert_eq!(parse_genre_ids("g-5,abc,g-7"), None, "混入非法项整体拒绝");
+        assert_eq!(parse_genre_ids(""), None);
     }
 
     #[test]
     fn parse_studio_ids_strict() {
-        assert_eq!(parse_studio_ids("s-5,s-6"), vec![5, 6]);
-        assert_eq!(parse_studio_ids("5,6"), Vec::<i64>::new(), "裸数字不再兼容");
-        assert_eq!(
-            parse_studio_ids("s-5,g-7"),
-            vec![5],
-            "genre 前缀不算 studio"
-        );
+        assert_eq!(parse_studio_ids("s-5,s-6"), Some(vec![5, 6]));
+        assert_eq!(parse_studio_ids("5,6"), None, "裸数字不再兼容");
+        assert_eq!(parse_studio_ids("s-5,g-7"), None, "genre 前缀不算 studio");
     }
 
     #[test]
     fn parse_item_ids_strict() {
-        assert_eq!(parse_item_ids("i-5,i-6"), vec![5, 6]);
-        assert_eq!(parse_item_ids("5,6"), Vec::<i64>::new(), "裸数字不再兼容");
-        assert_eq!(parse_item_ids("i-5,p-7"), vec![5], "people 前缀不算 item");
+        assert_eq!(parse_item_ids("i-5,i-6"), Some(vec![5, 6]));
+        assert_eq!(parse_item_ids("5,6"), None, "裸数字不再兼容");
+        assert_eq!(parse_item_ids("i-5,p-7"), None, "people 前缀不算 item");
     }
 }

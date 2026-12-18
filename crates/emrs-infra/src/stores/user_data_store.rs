@@ -32,8 +32,9 @@ async fn upsert_user_item_data(db: &Db, user_id: i64, item_id: i64) -> Result<()
 /// 记录播放进度（upsert）。
 ///
 /// `item_id` 为目标 item.id（movie/series/episode 统一粒度）。
-/// `play_ms` → `playback_position_ticks`（× 10000）；`is_complete` → `played`。
+/// `play_ms` → `playback_position_ticks`（× 10000，饱和乘法防溢出）；`is_complete` → `played`。
 /// `play_count` 由开播上报（[`mark_started`]）递增，此处不再 +1。
+/// 每次合法进度都会刷新 `last_played_date` 与 `updated_at`（实际播放时间）。
 pub async fn upsert_progress(
     db: &Db,
     user_id: i64,
@@ -42,7 +43,7 @@ pub async fn upsert_progress(
     is_complete: bool,
 ) -> Result<()> {
     let now = emrs_core::emby::format_time_now();
-    let position_ticks = play_ms * 10_000;
+    let position_ticks = play_ms.saturating_mul(10_000);
 
     upsert_user_item_data(db, user_id, item_id).await?;
 
@@ -70,6 +71,7 @@ pub async fn upsert_progress(
 ///
 /// 每次开播（`POST /Sessions/Playing`）递增播放次数，作为 Resume 的
 /// "看过/正在看" 标记。新用户首播会先插入一行（play_count 0 → 1）。
+/// 同时刷新 `last_played_date` 与 `updated_at`，续播排序以实际播放活动时间为准。
 pub async fn mark_started(db: &Db, user_id: i64, item_id: i64) -> Result<()> {
     upsert_user_item_data(db, user_id, item_id).await?;
 
@@ -77,9 +79,11 @@ pub async fn mark_started(db: &Db, user_id: i64, item_id: i64) -> Result<()> {
     sqlx::query(
         "UPDATE user_item_data \
          SET play_count = play_count + 1, \
+             last_played_date = ?, \
              updated_at = ? \
          WHERE user_id = ? AND item_id = ?",
     )
+    .bind(&now)
     .bind(&now)
     .bind(user_id)
     .bind(item_id)
@@ -92,16 +96,16 @@ pub async fn mark_started(db: &Db, user_id: i64, item_id: i64) -> Result<()> {
 /// 标记收藏（upsert, 三方言兼容）。
 ///
 /// 新表 `user_item_data` 统一到 `item_id` 粒度，不再区分 video_list/season/episode。
+/// 只改 `is_favorite`，不触碰 `updated_at` / `last_played_date`：收藏切换不是播放活动，
+/// 不能改变续播排序（包括 `last_played_date` 为空的历史记录）。
 pub async fn toggle_favorite(db: &Db, user_id: i64, item_id: i64, favorite: bool) -> Result<()> {
     upsert_user_item_data(db, user_id, item_id).await?;
 
-    let now = emrs_core::emby::format_time_now();
     sqlx::query(
-        "UPDATE user_item_data SET is_favorite = ?, updated_at = ? \
+        "UPDATE user_item_data SET is_favorite = ? \
          WHERE user_id = ? AND item_id = ?",
     )
     .bind(favorite as i64)
-    .bind(&now)
     .bind(user_id)
     .bind(item_id)
     .execute(db.pool())

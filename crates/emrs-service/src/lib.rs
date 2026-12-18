@@ -6,7 +6,9 @@
 //! - [`importer`]：三阶段流水线 Scan→Probe→Scrape + Importer 门面
 //! - [`auth`]：登录编排（验密 → 签发 token → 写登录事件）
 //! - [`job`]：JobManager（后台任务状态表 + tokio::spawn 协作取消）
+//! - [`activity`]：按用户、设备、条目识别的有界播放活动表（`/Sessions` 内存态）
 
+pub mod activity;
 pub mod auth;
 pub mod importer;
 pub mod job;

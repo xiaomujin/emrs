@@ -8,7 +8,7 @@ use crate::emby::ViewsUserData;
 use emrs_infra::db::Db;
 use emrs_infra::stores::PlaybackStore;
 
-use super::{parse_id, resolve_item_id};
+use super::resolve_item_id;
 use crate::state::AppState;
 
 /// POST|DELETE /Users/{user_id}/FavoriteItems/{item_id}：收藏/取消收藏。
@@ -18,13 +18,13 @@ pub(super) async fn toggle_favorite(
     method: Method,
     Path((user_id, item_id)): Path<(i64, String)>,
 ) -> Response {
-    let Some(num_id) = parse_id(&item_id) else {
+    let Some(target) = resolve_item_id(&st, &item_id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let is_favorite = method == Method::POST;
 
-    match PlaybackStore::toggle_favorite(&st.db, user_id, num_id, is_favorite).await {
-        Ok(()) => favorite_response(&st.db, user_id, num_id).await,
+    match PlaybackStore::toggle_favorite(&st.db, user_id, target, is_favorite).await {
+        Ok(()) => favorite_response(&st.db, user_id, target).await,
         Err(e) => {
             tracing::error!(error = %e, "toggle_favorite failed");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -37,11 +37,11 @@ pub(super) async fn delete_favorite(
     State(st): State<AppState>,
     Path((user_id, item_id)): Path<(i64, String)>,
 ) -> Response {
-    let Some(num_id) = parse_id(&item_id) else {
+    let Some(target) = resolve_item_id(&st, &item_id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    match PlaybackStore::toggle_favorite(&st.db, user_id, num_id, false).await {
-        Ok(()) => favorite_response(&st.db, user_id, num_id).await,
+    match PlaybackStore::toggle_favorite(&st.db, user_id, target, false).await {
+        Ok(()) => favorite_response(&st.db, user_id, target).await,
         Err(e) => {
             tracing::error!(error = %e, "delete_favorite failed");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()

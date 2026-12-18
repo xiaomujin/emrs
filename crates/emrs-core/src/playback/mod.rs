@@ -7,6 +7,7 @@
 //! 磁盘块缓存 [`block_cache`](emrs_infra::block_cache) 是文件 IO，属 emrs-infra。
 
 mod local;
+pub mod progress;
 pub mod redirect;
 pub mod ticket;
 

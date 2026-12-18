@@ -11,8 +11,10 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 use emrs_core::config::Config;
+use emrs_core::query::{ItemQuery, ItemType};
 use emrs_infra::cache::MemoryCache;
 use emrs_infra::db::Db;
+use emrs_infra::stores::ItemsStore;
 use emrs_server::{AppState, router};
 use emrs_service::importer::Importer;
 
@@ -431,6 +433,65 @@ async fn full_pipeline() {
     );
     assert_eq!(v["UserData"]["Played"], false, "15 分钟不应标记看完");
     assert_eq!(v["UserData"]["PlayCount"], 1, "开播上报应递增 play_count");
+
+    // ---- 分页：Resume/NextUp 空页仍报分页前总数；季/剧下钻仅显式分页时切片 ----
+    for path in [
+        "/Users/1/Items/Resume?Limit=1&StartIndex=1",
+        "/Shows/NextUp?Limit=1&StartIndex=1",
+    ] {
+        let v = get_json(&app, path, &token).await;
+        assert!(
+            v["Items"].as_array().unwrap().is_empty(),
+            "{path} 越界页应无条目"
+        );
+        assert_eq!(v["TotalRecordCount"], 1, "{path} 空页仍应报分页前总数 1");
+    }
+    let v = get_json(
+        &app,
+        &format!("/Users/1/Items?ParentId={season_id}&Limit=1"),
+        &token,
+    )
+    .await;
+    assert_eq!(
+        v["TotalRecordCount"], 2,
+        "按季下钻 Limit=1 的总数应为分页前 2"
+    );
+    let page = v["Items"].as_array().unwrap();
+    assert_eq!(page.len(), 1, "按季下钻 Limit=1 应精确返回 1 集");
+    assert_eq!(
+        page[0]["Id"].as_str(),
+        Some(ep1_id.as_str()),
+        "应按集号取 E01"
+    );
+    let v = get_json(
+        &app,
+        &format!("/Users/1/Items?ParentId={season_id}&Limit=1&StartIndex=1"),
+        &token,
+    )
+    .await;
+    assert_eq!(
+        (
+            v["TotalRecordCount"].as_i64(),
+            v["Items"].as_array().unwrap().len()
+        ),
+        (Some(2), 1),
+        "按季下钻第二页保留分页前总数 2"
+    );
+    assert_eq!(v["Items"][0]["Id"].as_str(), Some(ep2_id.as_str()));
+    let v = get_json(
+        &app,
+        &format!("/Users/1/Items?ParentId={series_id}&Limit=1&StartIndex=1"),
+        &token,
+    )
+    .await;
+    assert_eq!(
+        (
+            v["TotalRecordCount"].as_i64(),
+            v["Items"].as_array().unwrap().len()
+        ),
+        (Some(1), 0),
+        "按剧下钻越界页保留季总数 1"
+    );
 
     // ---- Resume（续看）：同剧只出 anchor 一集；E01 看了一半 → 代表集即 E01 ----
     let v = get_json(&app, "/Users/1/Items/Resume", &token).await;
@@ -1289,4 +1350,380 @@ async fn latest_parent_id_filter() {
 
     let _ = std::fs::remove_dir_all(std::path::Path::new(&lib_a).parent().unwrap());
     let _ = std::fs::remove_dir_all(std::path::Path::new(&lib_b).parent().unwrap());
+}
+/// 统一列表查询夹具的库/条目/分类 ID。
+struct Fx {
+    lib_a: i64,
+    lib_b: i64,
+    movie: i64,
+    tie1: i64,
+    tie2: i64,
+    other: i64,
+    series: i64,
+    episode: i64,
+    ga: i64,
+    gd: i64,
+    studio: i64,
+    actor: i64,
+}
+
+const FAV_SQL: &str =
+    "INSERT INTO user_item_data (user_id, item_id, played, is_favorite) VALUES (1, ?, ?, 1)";
+
+/// 查询单值 i64（夹具专用）。
+async fn one(db: &emrs_infra::db::Db, sql: &str) -> i64 {
+    let q = sqlx::query_scalar::<_, i64>(sql);
+    q.fetch_one(db.pool()).await.unwrap()
+}
+
+/// 按顺序绑定 i64 参数并执行夹具 SQL。
+async fn ex(db: &emrs_infra::db::Db, sql: &str, vals: &[i64]) {
+    let mut q = sqlx::query(sql);
+    for v in vals {
+        q = q.bind(*v);
+    }
+    q.execute(db.pool()).await.unwrap();
+}
+
+/// 插入最小 item 行（其余列走默认值）并返回其 ID。
+async fn add_item(db: &emrs_infra::db::Db, ty: &str, lib: i64, title: &str) -> i64 {
+    let q = sqlx::query_scalar(
+        "INSERT INTO item (type, library_id, title) VALUES (?, ?, ?) RETURNING id",
+    );
+    let q = q.bind(ty).bind(lib).bind(title);
+    q.fetch_one(db.pool()).await.unwrap()
+}
+
+/// 写入 item 关联表（只绑定两列，其余默认值）。
+async fn link(db: &emrs_infra::db::Db, tbl: &str, col: &str, item: i64, rel: i64) {
+    let sql = format!("INSERT INTO {tbl} (item_id, {col}) VALUES (?, ?)");
+    ex(db, &sql, &[item, rel]).await;
+}
+
+/// 在真实扫描的 `sample_library` 上补第二库、同标题电影、分类关联与收藏进度；
+/// 单集 E01 的媒体时长置为 1430 秒，用于断言分页补全媒体源。
+async fn seed(state: &AppState) -> Fx {
+    let db = &state.db;
+    let q = "SELECT id FROM item WHERE type='movie' AND title='Big Buck Bunny'";
+    let movie = one(db, q).await;
+    let q = "SELECT id FROM item WHERE type='series' AND title='Test Show'";
+    let series = one(db, q).await;
+    let q = "SELECT id FROM item WHERE type='episode' AND episode_number=1";
+    let episode = one(db, q).await;
+    let q = "SELECT library_id FROM item WHERE title='Big Buck Bunny'";
+    let lib_a = one(db, q).await;
+    let q = "INSERT INTO library (name) VALUES ('Catalog Second')";
+    ex(db, q, &[]).await;
+    let lib_b = one(db, "SELECT id FROM library WHERE name='Catalog Second'").await;
+    let tie1 = add_item(db, "movie", lib_a, "Tie Movie").await;
+    let tie2 = add_item(db, "movie", lib_a, "Tie Movie").await;
+    let other = add_item(db, "movie", lib_b, "Other Movie").await;
+    let q = "UPDATE media_source SET file_duration=1430 WHERE item_id=?";
+    ex(db, q, &[episode]).await;
+    for q in [
+        "INSERT INTO genre (name) VALUES ('Action')",
+        "INSERT INTO genre (name) VALUES ('Drama')",
+        "INSERT INTO studio (name) VALUES ('Studio One')",
+        "INSERT INTO tag (name) VALUES ('tagA')",
+        "INSERT INTO tag (name) VALUES ('tagB')",
+        "INSERT INTO people (tmdb_id, name) VALUES ('99001', 'Catalog Actor')",
+    ] {
+        ex(db, q, &[]).await;
+    }
+    let ga = one(db, "SELECT id FROM genre WHERE name='Action'").await;
+    let gd = one(db, "SELECT id FROM genre WHERE name='Drama'").await;
+    let studio = one(db, "SELECT id FROM studio WHERE name='Studio One'").await;
+    let tag_a = one(db, "SELECT id FROM tag WHERE name='tagA'").await;
+    let tag_b = one(db, "SELECT id FROM tag WHERE name='tagB'").await;
+    let actor = one(db, "SELECT id FROM people WHERE tmdb_id='99001'").await;
+
+    // movie：Action、Studio One、Actor、tagA+tagB、收藏已看；series：Action、Actor、tagA、收藏未看。
+    // other：Drama、tagB、收藏已看；episode：收藏未看。
+    for item in [movie, series] {
+        link(db, "item_genre", "genre_id", item, ga).await;
+        link(db, "item_people", "people_id", item, actor).await;
+        link(db, "item_tag", "tag_id", item, tag_a).await;
+    }
+    link(db, "item_genre", "genre_id", other, gd).await;
+    link(db, "item_studio", "studio_id", movie, studio).await;
+    link(db, "item_tag", "tag_id", movie, tag_b).await;
+    link(db, "item_tag", "tag_id", other, tag_b).await;
+    for (item, played) in [(movie, 1), (series, 0), (other, 1), (episode, 0)] {
+        ex(db, FAV_SQL, &[item, played]).await;
+    }
+    Fx {
+        lib_a,
+        lib_b,
+        movie,
+        tie1,
+        tie2,
+        other,
+        series,
+        episode,
+        ga,
+        gd,
+        studio,
+        actor,
+    }
+}
+
+/// GET `/Users/1/Items?...` 并解析 JSON。
+async fn items(app: &axum::Router, token: &str, q: &str) -> Value {
+    get_json(app, &format!("/Users/1/Items?{q}"), token).await
+}
+
+/// 提取 ItemsResponse 的 ItemId 顺序列表。
+fn ids(v: &Value) -> Vec<String> {
+    let rows = v["Items"].as_array().unwrap();
+    rows.iter()
+        .map(|i| i["Id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// 读取 TotalRecordCount。
+fn total(v: &Value) -> i64 {
+    v["TotalRecordCount"].as_i64().unwrap()
+}
+
+/// 断言 Items 的 ID 顺序与总数。
+fn check(v: &Value, want: &[&String], n: i64) {
+    let want: Vec<String> = want.iter().map(|s| (*s).clone()).collect();
+    assert_eq!((ids(v), total(v)), (want, n));
+}
+
+/// 取 Items 中指定 ItemId 的条目。
+fn by_id<'a>(v: &'a Value, id: &str) -> &'a Value {
+    let rows = v["Items"].as_array().unwrap();
+    rows.iter().find(|i| i["Id"] == id).unwrap()
+}
+
+/// 第 3 阶段统一列表查询：分页总数、空页、稳定跨页、混合类型与按库过滤。
+#[tokio::test]
+async fn items_query_paginates_mixed_types_with_stable_order() {
+    let state = test_state().await;
+    let lib = sample_library();
+    Importer::new(state.db.clone()).scan(&lib).await.unwrap();
+    let f = seed(&state).await;
+    let app = router(state.clone());
+    let token = login_token(&app).await;
+    let (m, t1, t2, o, s) = (
+        format!("i-{}", f.movie),
+        format!("i-{}", f.tie1),
+        format!("i-{}", f.tie2),
+        format!("i-{}", f.other),
+        format!("i-{}", f.series),
+    );
+
+    // Movie 分页：每页真实总数、按标题+i.id 跨页不重不漏、重复页、末页/越界空页。
+    let mut got = Vec::new();
+    for start in 0..4 {
+        let q = format!("IncludeItemTypes=Movie&Limit=1&StartIndex={start}");
+        let v = items(&app, &token, &q).await;
+        assert_eq!(total(&v), 4, "{q}");
+        got.extend(ids(&v));
+    }
+    assert_eq!(got, vec![m.clone(), o.clone(), t1.clone(), t2.clone()]);
+    let v = items(&app, &token, "IncludeItemTypes=Movie&Limit=1&StartIndex=2").await;
+    check(&v, &[&t1], 4);
+    for start in [4, 99] {
+        let q = format!("IncludeItemTypes=Movie&Limit=1&StartIndex={start}");
+        let v = items(&app, &token, &q).await;
+        assert_eq!((ids(&v).len(), total(&v)), (0, 4), "{q}");
+    }
+    // Limit 非负归一化：0/负值空行但保留总数；负 StartIndex 按 0。
+    for q in [
+        "IncludeItemTypes=Movie&Limit=0",
+        "IncludeItemTypes=Movie&Limit=-5",
+    ] {
+        let v = items(&app, &token, q).await;
+        assert_eq!((ids(&v).len(), total(&v)), (0, 4), "{q}");
+    }
+    let v = items(&app, &token, "IncludeItemTypes=Movie&Limit=1&StartIndex=-7").await;
+    check(&v, &[&m], 4);
+
+    // 混合 Movie,Series,Video：两类型并去重，跨页保留总数。
+    let mut mixed = Vec::new();
+    for start in [0, 2, 4] {
+        let q = format!("IncludeItemTypes=Movie,Series,Video&Limit=2&StartIndex={start}");
+        let v = items(&app, &token, &q).await;
+        assert_eq!(total(&v), 5, "{q}");
+        mixed.extend(ids(&v));
+    }
+    assert_eq!(
+        mixed,
+        vec![m.clone(), o.clone(), s.clone(), t1.clone(), t2.clone()]
+    );
+    let v = items(&app, &token, "IncludeItemTypes=Movie,Series,Video").await;
+    let has = |ty: &str| {
+        v["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["Type"] == ty)
+    };
+    assert!(has("Movie") && has("Series"), "混合需含 Movie+Series");
+    let v = items(&app, &token, "IncludeItemTypes=Video").await;
+    check(&v, &[&m, &o, &t1, &t2], 4);
+    // SortBy/Order 反向标题，平局仍按 i.id 升序；按库过滤与越界页总数。
+    let q = "IncludeItemTypes=Movie&SortBy=Title&SortOrder=Descending";
+    check(&items(&app, &token, q).await, &[&t1, &t2, &o, &m], 4);
+    let q = format!("IncludeItemTypes=Movie&ParentId=l-{}", f.lib_a);
+    check(&items(&app, &token, &q).await, &[&m, &t1, &t2], 3);
+    let q = format!(
+        "IncludeItemTypes=Movie&ParentId=l-{}&Limit=1&StartIndex=1",
+        f.lib_b
+    );
+    let v = items(&app, &token, &q).await;
+    assert_eq!((ids(&v).len(), total(&v)), (0, 1), "{q}");
+    // 显式不支持类型不得退化全量。
+    for q in [
+        "IncludeItemTypes=BoxSet",
+        "IncludeItemTypes=Unknown",
+        "IncludeItemTypes=Movie,BoxSet",
+    ] {
+        let v = items(&app, &token, q).await;
+        assert_eq!((ids(&v).len(), total(&v)), (0, 0), "{q}");
+    }
+    let _ = std::fs::remove_dir_all(std::path::Path::new(&lib).parent().unwrap());
+}
+
+/// 第 3 阶段统一列表查询：组合筛选交集、单集补全、严格非法 ID 与旧按库统计。
+#[tokio::test]
+async fn items_query_intersects_filters_and_rejects_invalid_ids() {
+    let state = test_state().await;
+    let lib = sample_library();
+    Importer::new(state.db.clone()).scan(&lib).await.unwrap();
+    let f = seed(&state).await;
+    let app = router(state.clone());
+    let token = login_token(&app).await;
+    let id = |n: i64| format!("i-{n}");
+    let (m, s, o, e) = (id(f.movie), id(f.series), id(f.other), id(f.episode));
+
+    // 收藏多类型：显式 Episode 含单集并补全媒体时长；中间页保留总数且按标题+id 排序。
+    let q = "IncludeItemTypes=Movie,Series,Episode&Filters=IsFavorite";
+    let v = items(&app, &token, q).await;
+    assert_eq!(total(&v), 4, "混合收藏覆盖 Movie/Series/Episode");
+    let got = ids(&v);
+    assert!(got.contains(&e) && got.contains(&m) && got.contains(&s) && got.contains(&o));
+    assert_eq!(by_id(&v, &e)["RunTimeTicks"], 1430_i64 * 10_000_000);
+    let q = "IncludeItemTypes=Movie,Series&Limit=1&StartIndex=1&Filters=IsFavorite";
+    check(&items(&app, &token, q).await, &[&o], 3);
+
+    // 默认收藏（无 IncludeItemTypes）与 Ids 指定单集应含单集（task-23 修 list.rs 前预期红）。
+    for q in ["Filters=IsFavorite", "IsFavorite=true"] {
+        let v = items(&app, &token, q).await;
+        assert_eq!(total(&v), 4, "{q} 默认收藏应含单集");
+        assert!(ids(&v).contains(&e), "{q} Items 应含单集");
+    }
+    let v = items(&app, &token, &format!("Ids={e}")).await;
+    check(&v, &[&e], 1);
+    assert_eq!(v["Items"][0]["RunTimeTicks"], 1430_i64 * 10_000_000);
+    // 显式 Episode+Ids（现行协议）：HTTP 卡片带媒体时长；Store 行补齐季/剧父链。
+    let q = format!("IncludeItemTypes=Episode&Ids={e}");
+    let v = items(&app, &token, &q).await;
+    check(&v, &[&e], 1);
+    assert_eq!(v["Items"][0]["RunTimeTicks"], 1430_i64 * 10_000_000);
+    let query = ItemQuery {
+        user_id: 1,
+        item_types: vec![ItemType::Episode],
+        ids: vec![f.episode],
+        ..Default::default()
+    };
+    let result = ItemsStore::query_items(&state.db, &query).await.unwrap();
+    let row = &result.items[0];
+    let chain = (row.series_id, row.series_name.as_deref(), row.file_second);
+    assert_eq!(chain, (Some(f.series), Some("Test Show"), Some(1430)));
+
+    // IsPlayed/Filters 与收藏等取交集（显式类型，不依赖默认类型策略）。
+    let q = "IncludeItemTypes=Movie,Series,Episode&Filters=IsFavorite,IsPlayed";
+    let v = items(&app, &token, q).await;
+    check(&v, &[&m, &o], 2);
+    let q = "IncludeItemTypes=Movie,Series,Episode&IsFavorite=true&IsPlayed=false";
+    let v = items(&app, &token, q).await;
+    assert_eq!(total(&v), 2, "收藏且未看 = series+episode");
+    let q = "IncludeItemTypes=Movie,Series&Filters=IsUnplayed";
+    let v = items(&app, &token, q).await;
+    assert_eq!(total(&v), 3, "未看含 series 与 2 部无记录 Tie");
+    let q = "IncludeItemTypes=Movie,Series&IsPlayed=true";
+    let v = items(&app, &token, q).await;
+    check(&v, &[&m, &o], 2);
+
+    // 单维度过滤（同维度 IN 任一命中）。
+    let action = format!("GenreIds=g-{}", f.ga);
+    let drama = format!("GenreIds=g-{}", f.gd);
+    let studio = format!("StudioIds=s-{}", f.studio);
+    let person = format!("PersonIds=p-{}", f.actor);
+    let cases: [(&str, Vec<&String>, i64); 6] = [
+        (&action, vec![&m, &s], 2),
+        (&drama, vec![&o], 1),
+        (&studio, vec![&m], 1),
+        (&person, vec![&m, &s], 2),
+        ("Tags=tagA", vec![&m, &s], 2),
+        ("Tags=tagA,tagB", vec![&m], 1),
+    ];
+    for (q, want, n) in cases {
+        let v = items(&app, &token, q).await;
+        check(&v, &want, n);
+    }
+
+    // 多维交集：genre+person+tag 命中 movie/series；叠加 studio 或已看后仅 movie。
+    let base = format!("{action}&{person}&Tags=tagA");
+    let combos = [
+        (format!("Filters=IsFavorite&{base}"), vec![&m, &s]),
+        (format!("Filters=IsFavorite&{studio}&{base}"), vec![&m]),
+        (format!("Filters=IsFavorite,IsPlayed&{base}"), vec![&m]),
+        (format!("Filters=IsFavorite,IsUnplayed&{base}"), vec![&s]),
+        (
+            format!("Filters=IsFavorite,IsPlayed&{studio}&{base}"),
+            vec![&m],
+        ),
+    ];
+    for (q, want) in &combos {
+        let v = items(&app, &token, q).await;
+        check(&v, want, want.len() as i64);
+    }
+
+    // 搜索去尾点叠加收藏/标签；ListItemIds 与 Ids 各自交集。
+    let q = "IncludeItemTypes=Movie,Series&SearchTerm=Bunny.&Tags=tagA&Filters=IsFavorite";
+    check(&items(&app, &token, q).await, &[&m], 1);
+    let q = format!("IncludeItemTypes=Movie&ListItemIds={m},{s}");
+    check(&items(&app, &token, &q).await, &[&m], 1);
+    let q = format!("Ids={m},{s}&ListItemIds={s},{o}");
+    check(&items(&app, &token, &q).await, &[&s], 1);
+
+    // 显式非法/裸 ID 返回空页，绝不退化全量。
+    for q in [
+        "Ids=42",
+        "Ids=i-abc",
+        "Ids=i-1,abc",
+        "ListItemIds=1,2",
+        "PersonIds=abc",
+        "PersonIds=p-1,x-2",
+        "StudioIds=5",
+        "GenreIds=g-1,bad",
+    ] {
+        let v = items(&app, &token, q).await;
+        assert_eq!((ids(&v).len(), total(&v)), (0, 0), "{q}");
+    }
+
+    // 按库与收藏组合；旧按库列表 Store 入口回归。
+    let q = format!("ParentId=l-{}&Filters=IsFavorite", f.lib_b);
+    check(&items(&app, &token, &q).await, &[&o], 1);
+    let q = format!("ParentId=l-{}&IncludeItemTypes=Movie", f.lib_a);
+    assert_eq!(
+        total(&items(&app, &token, &q).await),
+        3,
+        "lib_a 应含 3 部电影"
+    );
+    let db = &state.db;
+    let movies = ItemsStore::list_movies_by_library(db, 1, Some(f.lib_a), 50, 0)
+        .await
+        .unwrap();
+    assert_eq!((movies.total, movies.items.len()), (3, 3));
+    let series_list = ItemsStore::list_series_by_library(db, 1, Some(f.lib_a), 50, 0)
+        .await
+        .unwrap();
+    assert_eq!((series_list.total, series_list.items.len()), (1, 1));
+
+    let _ = std::fs::remove_dir_all(std::path::Path::new(&lib).parent().unwrap());
 }
