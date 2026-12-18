@@ -465,9 +465,11 @@ pub fn item_to_json(
 ///
 /// 仅 Movie/Episode（有 media 的项）会附加；Season/Series 等 folder 项保持不附加。
 /// 无来源、查询失败或签票失败时保持不附加，兼容原详情的省略语义。
+/// `ticket_ttl_secs` 取自 `playback.ticket_ttl_secs`，与 PlaybackInfo 共用同一签票路径。
 pub async fn attach_media_sources(
     db: &Db,
     signing_key: Option<&str>,
+    ticket_ttl_secs: i64,
     user_id: i64,
     item: &ItemRow,
     dto: &mut ItemDto,
@@ -476,7 +478,8 @@ pub async fn attach_media_sources(
         return;
     }
     if let Ok(sources) = media_store::list_media_sources(db, item.id).await
-        && let Ok(media_sources) = media_sources_json_all(db, signing_key, user_id, &sources).await
+        && let Ok(media_sources) =
+            media_sources_json_all(db, signing_key, ticket_ttl_secs, user_id, &sources).await
         && !media_sources.is_empty()
     {
         dto.media_sources = Some(media_sources);

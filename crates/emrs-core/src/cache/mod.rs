@@ -1,6 +1,6 @@
 //! 缓存抽象：`Cache` trait + 错误类型。
 //!
-//! 具体实现（memory(moka) / redis / valkey、双层门面）在 emrs-infra `cache` 模块。
+//! 具体实现（memory(moka) / redis / valkey）在 emrs-infra `cache` 模块。
 //! Redis 与 Valkey 复用同一 RESP 客户端，仅 `name()` 区分用于日志。
 
 use std::time::Duration;

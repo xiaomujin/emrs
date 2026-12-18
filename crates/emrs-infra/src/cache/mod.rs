@@ -1,18 +1,13 @@
-//! 缓存实现：memory(moka) / redis / valkey + 两层门面 + 工厂。
+//! 缓存实现：memory(moka) / redis / valkey + 工厂。
 //!
 //! `Cache` trait 与 [`CacheError`] 定义在 emrs-core `cache` 模块，本模块只做实现。
+//! 使用方直接持有 `Arc<dyn Cache>`；这里不提供领域门面或启动预热。
 
-mod facade;
 mod memory;
 mod redis;
 
 use std::sync::Arc;
 
-pub use facade::preheat;
-pub use facade::{
-    AuthCache, CacheFacade, DefaultAuthCache, DefaultMediaCache, DefaultPlaybackCache,
-    DefaultSessionCache, MediaCache, PlaybackCache, SessionCache, TwoTierCache,
-};
 pub use memory::MemoryCache;
 pub use redis::{RedisCache, SharedConnection, ValkeyCache};
 
@@ -55,7 +50,6 @@ mod tests {
         let cfg = CacheConfig {
             backend: CacheBackend::Redis,
             url: None,
-            ..Default::default()
         };
         match new_cache(&cfg) {
             Err(CacheError::Unavailable(_)) => {}

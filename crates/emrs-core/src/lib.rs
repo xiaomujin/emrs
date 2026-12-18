@@ -8,7 +8,7 @@
 //! - [`auth`]：bcrypt 密码 / token 签发校验 / 认证上下文类型（DB 查询在 emrs-infra）
 //! - [`emby`]：[`emby_proto`] 门面 re-export
 //! - [`cloud`]：CloudDriver trait + DriverRegistry（内置驱动实现在 emrs-infra）
-//! - [`playback`]：PlaybackRouter（直链解析 + 缓存）/ ticket / block_cache
+//! - [`playback`]：PlaybackRouter（直链解析 + 可配置缓存）/ ticket / 本地路径解释
 //! - [`query`]：Items 列表统一查询模型（类型/过滤/排序/分页归一化）
 
 pub mod auth;

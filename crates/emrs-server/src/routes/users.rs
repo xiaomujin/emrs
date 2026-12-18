@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use emrs_core::auth::random_token;
 use emrs_infra::stores::auth_store::AuthStore;
+use emrs_service::auth::verify_login_password;
 
 use crate::middleware::device_from_parts;
 use crate::state::AppState;
@@ -221,7 +222,7 @@ async fn authenticate_by_name(State(state): State<AppState>, req: Request) -> Re
         }
     };
     if !user.password_hash.is_empty()
-        && !emrs_core::auth::verify_password(&user.password_hash, &password)
+        && !verify_login_password(&user.password_hash, &password).await
     {
         login_fail_record(&state, &ip).await;
         let _ = AuthStore::log_login_event(

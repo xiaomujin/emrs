@@ -190,10 +190,11 @@
         <h2>系统设置</h2>
         <div class="flex">
           <button class="ghost" id="btnSetAdd">+ 新增</button>
-          <button id="btnSetSave">保存全部</button>
+          <button id="btnSetSave">保存更改</button>
         </div>
       </div>
-      <p class="msg">app_setting 表的键值对，保存时 UPSERT 写入。</p>
+      <p class="msg">这里保存的是 app_setting 表中的后台键值；不会修改 emrs.yml，也不会更改播放签名密钥、TMDB API Key 等运行时敏感设置。</p>
+      <p class="msg">删除已保存的键并点“保存更改”后，会从 app_setting 表中显式删除该键，未加载的键不受影响；新建后又删掉的行不会提交。值允许为空字符串，会原样保存。</p>
       <p class="errbox" id="errSettings"></p>
       <div style="overflow:auto"><table>
         <thead><tr><th style="width:40%">键</th><th>值</th><th style="width:70px">操作</th></tr></thead>
@@ -286,6 +287,13 @@ const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({"&":"
 /* ---------- 状态切换 ---------- */
 function showLogin(){
   localStorage.removeItem("emrs_admin_token");
+  jobsTabActive = false;
+  stopAllJobPolls(true);
+  loadedSettingKeys = new Set();
+  $("#btnScanCancel").classList.add("hide");
+  $("#scanStatus").textContent = "-";
+  $("#scrapeStatus").textContent = "-";
+  $("#probeStatus").textContent = "-";
   $("#loginCard").classList.remove("hide");
   $("#panel").classList.add("hide");
   $("#btnLogout").classList.add("hide");
@@ -529,6 +537,7 @@ async function identifyItem(){
 }
 
 /* ---------- 设置 ---------- */
+let loadedSettingKeys = new Set();
 function settingRow(k, v){
   return `<tr>
     <td><input class="set-key" style="width:100%" value="${esc(k)}" ${k ? "readonly" : ""}></td>
@@ -542,6 +551,7 @@ async function loadSettings(){
     const r = await api("/admin/settings");
     const obj = (r && r.settings) || {};
     const entries = Object.entries(obj);
+    loadedSettingKeys = new Set(entries.map(([k]) => k));
     $("#tbodySettings").innerHTML = entries.length ? entries.map(([k,v]) => settingRow(k, v)).join("")
       : `<tr class="empty-row"><td colspan="3" style="color:var(--muted)">暂无设置，点右上角新增。</td></tr>`;
   }catch(e){ box.textContent = "加载失败：" + e.message; }
@@ -552,29 +562,37 @@ function addSettingRow(){
   tb.insertAdjacentHTML("beforeend", settingRow("", ""));
 }
 async function saveSettings(){
-  const body = {};
+  // 无原型字典：键名为 "__proto__"、"constructor" 等特殊名称时也能作为自有属性安全序列化。
+  const body = Object.create(null);
+  const present = new Set();
   let dup = false;
   $("#tbodySettings").querySelectorAll("tr").forEach((tr) => {
     const kInput = tr.querySelector(".set-key");
     if(!kInput) return;
-    const k = kInput.value.trim();
+    // 已加载的键保持原样（只读），新行键去首尾空白；避免误把带空白的旧键当成删除再新建。
+    const k = kInput.readOnly ? kInput.value : kInput.value.trim();
     const v = tr.querySelector(".set-val").value;
     if(k){
       if(Object.prototype.hasOwnProperty.call(body, k)){ dup = k; }
       body[k] = v;
+      present.add(k);
     }
   });
   if(dup){ $("#errSettings").textContent = "存在重复键：" + dup; return; }
+  // 仅对「加载过但当前行已不存在」的键发送显式 null 删除；新建后又删掉的行不在基线内，不提交。
+  loadedSettingKeys.forEach((k) => {
+    if(!present.has(k)) body[k] = null;
+  });
   try{
     const r = await api("/admin/settings", { method:"PUT", body: JSON.stringify(body) });
-    showToast("已保存 " + (r && typeof r.updated === "number" ? r.updated : Object.keys(body).length) + " 项");
+    const updated = r && typeof r.updated === "number" ? r.updated : null;
+    const deleted = r && typeof r.deleted === "number" ? r.deleted : 0;
+    showToast(updated == null ? "已保存" : ("已保存：写入 " + updated + " 项" + (deleted ? "，删除 " + deleted + " 项" : "")));
     loadSettings();
   }catch(e){ $("#errSettings").textContent = "保存失败：" + e.message; }
 }
 
 /* ---------- 扫描 ---------- */
-let pollTimer = null;
-let activeScanJob = null;
 async function loadScanPaths(){
   try{
     const r = await api("/admin/libraries");
@@ -594,39 +612,88 @@ async function startScan(){
     const r = await api("/admin/library/scan/start", { method:"POST", body });
     showToast("扫描已启动，job: " + r.job_id);
     $("#scanStatus").textContent = "扫描中（job " + r.job_id + "）…";
-    activeScanJob = r.job_id;
     $("#btnScanCancel").classList.remove("hide");
-    pollJob(r.job_id, "/admin/library/scan/", $("#scanStatus"), () => {
-      activeScanJob = null;
+    startJobPoll("scan", r.job_id, () => {
       $("#btnScanCancel").classList.add("hide");
     });
   }catch(e){ showToast("启动失败：" + e.message); }
 }
 async function cancelScan(){
-  if(!activeScanJob){ return; }
-  const id = activeScanJob;
+  const id = pollers.scan.jobId;
+  if(!id){ return; }
   try{
     await api("/admin/library/scan/" + id, { method:"DELETE" });
     $("#btnScanCancel").classList.add("hide");
-    showToast("已请求取消，等待扫描循环退出…");
-  }catch(e){ showToast("取消失败：" + e.message); }
+    if(jobsTabActive && token()) showToast("已请求取消，等待扫描循环退出…");
+  }catch(e){ if(jobsTabActive && token()) showToast("取消失败：" + e.message); }
 }
-async function pollJob(jobId, prefix, statusEl, onDone){
-  clearInterval(pollTimer);
-  pollTimer = setInterval(async () => {
-    try{
-      const r = await api(prefix + jobId);
-      statusEl.textContent = "job " + jobId + " 状态：" + r.status + " ｜ " + (r.progress || "");
-      if(r.summary) statusEl.textContent += " ｜ 结果：" + JSON.stringify(r.summary);
-      if(r.error) statusEl.textContent += " ｜ 错误：" + r.error;
-      if(r.status !== "running"){ clearInterval(pollTimer); if(onDone) onDone(); }
-    }catch(e){
-      statusEl.textContent = "查询失败：" + e.message;
-      clearInterval(pollTimer); if(onDone) onDone();
+
+/* ---------- 后台任务轮询（每个任务独立定时器；切页暂停，登出作废旧请求） ---------- */
+const pollers = {
+  scan:   { prefix:"/admin/library/scan/",   status:() => $("#scanStatus"),   timer:null, jobId:null, epoch:0, onDone:null },
+  scrape: { prefix:"/admin/library/scrape/", status:() => $("#scrapeStatus"), timer:null, jobId:null, epoch:0, onDone:null },
+  probe:  { prefix:"/admin/library/probe/",  status:() => $("#probeStatus"),  timer:null, jobId:null, epoch:0, onDone:null },
+};
+let jobsTabActive = false;
+
+function stopJobPoll(kind, reset){
+  const p = pollers[kind];
+  p.epoch++;
+  if(p.timer != null){ clearTimeout(p.timer); p.timer = null; }
+  if(reset){ p.jobId = null; p.onDone = null; }
+}
+function stopAllJobPolls(reset){
+  Object.keys(pollers).forEach((kind) => stopJobPoll(kind, reset));
+}
+function scheduleJobPoll(kind, epoch){
+  const p = pollers[kind];
+  if(epoch !== p.epoch || !p.jobId || !jobsTabActive) return;
+  p.timer = setTimeout(() => pollJobTick(kind, epoch), 1500);
+}
+async function pollJobTick(kind, epoch){
+  const p = pollers[kind];
+  p.timer = null;
+  if(epoch !== p.epoch || !p.jobId || !jobsTabActive) return;
+  const jobId = p.jobId;
+  try{
+    const r = await api(p.prefix + jobId);
+    // 请求在途期间可能切页、登出或启动同类新任务：旧响应不得写入界面或影响定时器。
+    if(epoch !== p.epoch || p.jobId !== jobId || !jobsTabActive) return;
+    let text = "job " + jobId + " 状态：" + r.status + " ｜ " + (r.progress || "");
+    if(r.summary) text += " ｜ 结果：" + JSON.stringify(r.summary);
+    if(r.error) text += " ｜ 错误：" + r.error;
+    p.status().textContent = text;
+    if(r.status !== "running"){
+      const done = p.onDone;
+      p.jobId = null; p.onDone = null; p.epoch++;
+      if(done) done();
+      return;
     }
-  }, 1500);
+  }catch(e){
+    if(epoch !== p.epoch || p.jobId !== jobId || !jobsTabActive) return;
+    p.status().textContent = "查询失败：" + e.message;
+    const done = p.onDone;
+    p.jobId = null; p.onDone = null; p.epoch++;
+    if(done) done();
+    return;
+  }
+  scheduleJobPoll(kind, epoch);
 }
-function stopPoll(){ clearInterval(pollTimer); }
+function startJobPoll(kind, jobId, onDone){
+  const p = pollers[kind];
+  stopJobPoll(kind, false); // 只替换同类任务的旧轮询，不触碰其它任务
+  p.jobId = jobId;
+  p.onDone = onDone || null;
+  if(!jobsTabActive) return;
+  scheduleJobPoll(kind, p.epoch);
+}
+function resumeJobPolls(){
+  if(!jobsTabActive) return;
+  Object.keys(pollers).forEach((kind) => {
+    const p = pollers[kind];
+    if(p.jobId && p.timer == null) scheduleJobPoll(kind, p.epoch);
+  });
+}
 
 /* ---------- 元数据刮削 ---------- */
 async function loadScrapeLibs(){
@@ -647,7 +714,7 @@ async function startScrape(){
     const r = await api("/admin/library/scrape/start", { method:"POST", body });
     showToast("刮削已启动，job: " + r.job_id);
     $("#scrapeStatus").textContent = "刮削中（job " + r.job_id + "）…";
-    pollJob(r.job_id, "/admin/library/scrape/", $("#scrapeStatus"));
+    startJobPoll("scrape", r.job_id);
   }catch(e){ showToast("启动失败：" + e.message); }
 }
 
@@ -663,7 +730,7 @@ async function startProbe(force){
     }
     showToast(label + "已启动，待处理 " + r.pending + " 个，job: " + r.job_id);
     $("#probeStatus").textContent = label + "中（job " + r.job_id + "）…";
-    pollJob(r.job_id, "/admin/library/probe/", $("#probeStatus"));
+    startJobPoll("probe", r.job_id);
   }catch(e){ showToast(label + "启动失败：" + e.message); }
 }
 
@@ -719,8 +786,10 @@ function switchTab(name){
   const pane = $("#tab-" + name);
   if(pane) pane.classList.remove("hide");
   activeTab = name;
-  stopPoll();
+  jobsTabActive = (name === "jobs");
+  if(!jobsTabActive) stopAllJobPolls(false);
   refreshAll();
+  if(jobsTabActive) resumeJobPolls();
 }
 
 /* ---------- 事件绑定 ---------- */

@@ -41,7 +41,6 @@ pub struct Config {
     pub cache: CacheConfig,
     pub emby: EmbyConfig,
     pub playback: PlaybackConfig,
-    pub cloud: CloudConfig,
     pub tmdb: TmdbConfig,
     pub http: HttpConfig,
     pub pipeline: PipelineConfig,
@@ -62,13 +61,17 @@ pub struct StorageConfig {
     pub max_connections: u32,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+/// 缓存配置。
+///
+/// 旧版 `default_ttl_secs` 无消费方，已移除；旧配置中残留该字段仍可正常加载
+/// （serde 默认忽略未知字段）。直链缓存 TTL 由
+/// `playback.redirect_cache_ttl_secs` 单独控制。
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 pub struct CacheConfig {
     pub backend: CacheBackend,
     /// redis/valkey 时必填；memory 时忽略
     pub url: Option<String>,
-    pub default_ttl_secs: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -96,9 +99,12 @@ pub struct EmbyConfig {
 pub struct PlaybackConfig {
     /// 播放票据签名密钥：从配置文件读取（必填，否则无法签发播放票据）
     pub signing_key: Option<String>,
-    /// 播放票据有效期（秒）
+    /// 播放票据有效期下限（秒），默认 6 小时（21600）。
+    ///
+    /// 正值按配置生效；`<= 0` 等非法值回退为默认 6 小时。已知媒体时长时，
+    /// 实际 TTL 取 `max(本值, 时长 + 1 小时)`，不会把长片截断。
     pub ticket_ttl_secs: i64,
-    /// 302 直链结果缓存上限（秒）
+    /// 直链解析结果缓存 TTL（秒），默认 10800；0 表示不读不写缓存。
     pub redirect_cache_ttl_secs: u64,
     /// strm/http 直链播放期缺流信息时异步 ffprobe 回填总开关（默认 true）。
     /// Probe 阶段只探测本地 file 源，strm 由播放请求命中时后台回填
@@ -106,13 +112,6 @@ pub struct PlaybackConfig {
     pub strm_probe_backfill: bool,
     /// 单次 strm 后台 ffprobe 超时（秒，默认 30）。远端 URL 可能挂起，必须兜底。
     pub strm_probe_timeout_secs: u64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
-pub struct CloudConfig {
-    /// 启用的 driver 列表（当前仅 http 直链）
-    pub drivers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -139,16 +138,16 @@ pub struct HttpConfig {
     /// 内联 hosts 行（每行 `IP host`），优先级最高——同名 host 覆盖远程/文件。
     pub hosts_inline: Vec<String>,
     /// 是否本机代理获取图片（`/Items/{id}/Images`），默认 false。
-    /// false：301 重定向到图片原始 URL，客户端直连上游，省本机带宽；
+    /// false：308 重定向到图片原始 URL，客户端直连上游，省本机带宽；
     /// true：本机下载后返回字节流（支持 maxWidth/maxHeight/quality 缩放，客户端访问不了图源时开启）。
     pub image_proxy: bool,
 }
 
-/// 四阶段流水线配置。
+/// 三阶段流水线配置：Scan（扫描落库）→ Probe（探测流信息）→ Scrape（刮削元数据）。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct PipelineConfig {
-    /// 是否启动后台四阶段轮询（默认 true）
+    /// 是否启动后台三阶段轮询（默认 true）
     pub enabled: bool,
     /// probe 阶段并发度（默认 2，同时在飞的 ffprobe 进程数上限）
     pub probe_concurrency: usize,
@@ -200,7 +199,7 @@ impl Default for PipelineConfig {
 
 impl Default for ServerConfig {
     fn default() -> Self {
-        Self { port: 8080 }
+        Self { port: 8086 }
     }
 }
 
@@ -225,16 +224,6 @@ impl Default for StorageConfig {
     }
 }
 
-impl Default for CacheConfig {
-    fn default() -> Self {
-        Self {
-            backend: CacheBackend::default(),
-            url: None,
-            default_ttl_secs: 3600,
-        }
-    }
-}
-
 impl Default for EmbyConfig {
     fn default() -> Self {
         Self {
@@ -249,18 +238,10 @@ impl Default for PlaybackConfig {
     fn default() -> Self {
         Self {
             signing_key: Some("emrs_signing_key".into()),
-            ticket_ttl_secs: 3600,
+            ticket_ttl_secs: crate::playback::PLAYBACK_TICKET_TTL.as_secs() as i64,
             redirect_cache_ttl_secs: 3 * 3600,
             strm_probe_backfill: true,
             strm_probe_timeout_secs: 30,
-        }
-    }
-}
-
-impl Default for CloudConfig {
-    fn default() -> Self {
-        Self {
-            drivers: vec!["http".into()],
         }
     }
 }
@@ -328,14 +309,18 @@ mod tests {
     #[test]
     fn defaults_are_sane() {
         let cfg = Config::default();
-        assert_eq!(cfg.server.port, 8080);
+        assert_eq!(cfg.server.port, 8086);
         assert_eq!(cfg.cache.backend, CacheBackend::Memory);
+        assert!(cfg.cache.url.is_none());
         assert!(cfg.storage.dsn.starts_with("sqlite:"));
-        assert!(cfg.cloud.drivers.contains(&"http".to_string()));
+        assert_eq!(cfg.playback.ticket_ttl_secs, 21_600);
+        assert_eq!(cfg.playback.redirect_cache_ttl_secs, 10_800);
     }
 
     #[test]
     fn yaml_overrides_defaults() {
+        // 旧配置中的 cache.default_ttl_secs / cloud.drivers 已被移除，
+        // 保留在 YAML 里也必须能正常加载（未知字段被忽略）。
         let yaml = r#"
 server:
   port: 9000
@@ -368,7 +353,6 @@ cloud:
         assert_eq!(cfg.cache.url.as_deref(), Some("redis://127.0.0.1:6379"));
         assert_eq!(cfg.emby.server_id, "srv-1");
         assert_eq!(cfg.playback.ticket_ttl_secs, 120);
-        assert_eq!(cfg.cloud.drivers, vec!["http".to_string()]);
     }
 
     #[test]
@@ -410,11 +394,41 @@ tmdb:
 
     #[test]
     fn embedded_default_is_valid() {
-        // 验证内嵌的 default.yml 可以被正确解析
+        // 内嵌 default.yml 必须可解析，端口、票据 TTL 等默认值与 Rust fallback 对齐。
         let embedded = Resource::get("default.yml").unwrap();
         let content = std::str::from_utf8(embedded.data.as_ref()).unwrap();
         let cfg: Config = serde_yaml::from_str(content).unwrap();
+        let defaults = Config::default();
         assert_eq!(cfg.server.port, 8086);
+        assert_eq!(cfg.server.port, defaults.server.port);
         assert_eq!(cfg.cache.backend, CacheBackend::Memory);
+        assert_eq!(
+            cfg.playback.ticket_ttl_secs,
+            defaults.playback.ticket_ttl_secs
+        );
+        assert_eq!(cfg.playback.ticket_ttl_secs, 21_600);
+        assert_eq!(
+            cfg.playback.redirect_cache_ttl_secs,
+            defaults.playback.redirect_cache_ttl_secs
+        );
+    }
+
+    #[test]
+    fn legacy_cache_and_cloud_fields_are_ignored() {
+        // 仅含两项已移除旧字段的配置仍能加载，且不影响现存字段的解析。
+        let yaml = r#"
+cache:
+  backend: "memory"
+  default_ttl_secs: 60
+cloud:
+  drivers:
+    - "http"
+playback:
+  ticket_ttl_secs: 21600
+"#;
+        let cfg = Config::from_yaml_str(yaml).unwrap();
+        assert_eq!(cfg.cache.backend, CacheBackend::Memory);
+        assert!(cfg.cache.url.is_none());
+        assert_eq!(cfg.playback.ticket_ttl_secs, 21_600);
     }
 }

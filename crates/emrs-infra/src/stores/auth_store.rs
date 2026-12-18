@@ -207,6 +207,7 @@ impl AuthStore {
 
     /// 首次启动时创建默认管理员（username=admin，随机密码）。
     /// 如果 admin 用户已存在则跳过。返回明文密码（仅首次）。
+    /// bcrypt 哈希在阻塞线程池执行，避免首次启动占用 Tokio 工作线程。
     pub async fn ensure_default_admin(db: &Db) -> Result<Option<String>> {
         let existing: Option<i64> =
             sqlx::query_scalar::<_, i64>("SELECT id FROM \"user\" WHERE role = 'admin' LIMIT 1")
@@ -216,7 +217,10 @@ impl AuthStore {
             return Ok(None);
         }
         let password = "admin123".to_string(); // 16 hex chars
-        let hash = hash_password(&password)?;
+        let hashing = password.clone();
+        let hash = tokio::task::spawn_blocking(move || hash_password(&hashing))
+            .await
+            .map_err(|error| anyhow::anyhow!("默认管理员密码哈希任务失败: {error}"))??;
         sqlx::query(
             "INSERT INTO \"user\" (username, password_hash, role) VALUES ('admin', ?, 'admin')",
         )

@@ -200,11 +200,13 @@ pub struct MediaSourceDto {
     chapters: Vec<serde_json::Value>,
 }
 
-/// 签发播放短票据：绑定 (uuid, user_id)，TTL = max(PLAYBACK_TICKET_TTL, 时长+1h)。
-/// 已知时长时按「时长+1h 缓冲」伸缩（覆盖拖动/暂停续播），未知或过短兜底 6h。
+/// 签发播放短票据：绑定 (uuid, user_id)，有效期由
+/// [`emrs_core::playback::ticket_ttl_secs`] 按 `playback.ticket_ttl_secs` 下限与
+/// 「已知时长 + 1h」取大计算；配置非正数回退默认 6h，过期时间饱和相加不溢出。
 /// 未配置 `playback.signing_key` 时返回 Err——调用方据此 500，不降级为 `/Videos/` 直链。
 fn issue_playback_ticket(
     signing_key: Option<&str>,
+    ticket_ttl_secs: i64,
     user_id: i64,
     uuid: &str,
     duration_secs: Option<i64>,
@@ -215,15 +217,11 @@ fn issue_playback_ticket(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let ttl = duration_secs
-        .filter(|&s| s > 0)
-        .map(|s| (s as u64).saturating_add(3600))
-        .unwrap_or(0)
-        .max(emrs_core::playback::PLAYBACK_TICKET_TTL.as_secs());
+    let ttl = emrs_core::playback::ticket_ttl_secs(ticket_ttl_secs, duration_secs);
     let claims = TicketClaims {
         uuid: uuid.to_string(),
         user_id,
-        exp: now + ttl,
+        exp: now.saturating_add(ttl),
     };
     issue_ticket(&claims, key.as_bytes())
 }
@@ -241,6 +239,7 @@ fn issue_playback_ticket(
 pub async fn media_sources_json(
     db: &Db,
     signing_key: Option<&str>,
+    ticket_ttl_secs: i64,
     user_id: i64,
     media: &MediaSourceRow,
     is_first: bool,
@@ -250,7 +249,14 @@ pub async fn media_sources_json(
         None => HashMap::new(),
     };
     let subtitles = subtitles_for(&grouped, media.media_id);
-    build_media_source_json(signing_key, user_id, media, subtitles, is_first)
+    build_media_source_json(
+        signing_key,
+        ticket_ttl_secs,
+        user_id,
+        media,
+        subtitles,
+        is_first,
+    )
 }
 
 /// 一次批取全部来源的外挂字幕，再按各源 id 取值成型（`media_source.id` 稳定顺序）。
@@ -265,6 +271,7 @@ pub async fn media_sources_json(
 pub async fn media_sources_json_all(
     db: &Db,
     signing_key: Option<&str>,
+    ticket_ttl_secs: i64,
     user_id: i64,
     sources: &[MediaSourceRow],
 ) -> anyhow::Result<Vec<MediaSourceDto>> {
@@ -278,6 +285,7 @@ pub async fn media_sources_json_all(
         let subtitles = subtitles_for(&grouped, media.media_id);
         out.push(build_media_source_json(
             signing_key,
+            ticket_ttl_secs,
             user_id,
             media,
             subtitles,
@@ -314,11 +322,13 @@ fn subtitles_for(
 /// 单个来源 → Emby MediaSource DTO（该源外部字幕已由调用方批取）。
 ///
 /// `DirectStreamUrl` 恒为签名短票据 `/s/{ticket}`，客户端直连播放无需再带 token；
-/// 票据按时长伸缩（≥6h）且仅限本 uuid 播放，过期即失效。
+/// 票据有效期取 `playback.ticket_ttl_secs` 下限与「时长 + 1h」的较大值，
+/// 仅限本 uuid 播放，过期即失效。
 /// 未配置签名密钥时返回错误（不降级为 `/Videos/` 直链）。
 /// `is_first`：多版本首源 `Default`，其余 `Grouping`（对齐官方）。
 fn build_media_source_json(
     signing_key: Option<&str>,
+    ticket_ttl_secs: i64,
     user_id: i64,
     media: &MediaSourceRow,
     subtitles: &[ExternalSubtitleRow],
@@ -329,10 +339,16 @@ fn build_media_source_json(
     let container = media.file_container.as_deref().unwrap_or("mp4");
 
     // DirectStreamUrl 用短时效票据 /s/{ticket}：不泄露用户主 token，
-    // 票据按时长伸缩（≥6h）且仅限本 uuid 播放。
+    // 票据按配置下限与媒体时长伸缩，仅限本 uuid 播放。
     let direct_url = format!(
         "/s/{}",
-        issue_playback_ticket(signing_key, user_id, uuid, media.file_second)?
+        issue_playback_ticket(
+            signing_key,
+            ticket_ttl_secs,
+            user_id,
+            uuid,
+            media.file_second,
+        )?
     );
 
     // 流信息（ffprobe 解析，扫描时写入 media_source.metadata；外部字幕由调用方批取合并）
@@ -914,5 +930,48 @@ mod tests {
             !sa.as_object().unwrap().contains_key("Height"),
             "Audio 不应带 Height"
         );
+    }
+
+    /// 票据签发同时采用配置下限与媒体时长 + 1h，配置非正数回退默认 6h。
+    #[test]
+    fn playback_ticket_uses_config_floor_and_media_duration() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use emrs_core::playback::ticket::verify_ticket;
+
+        let now = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        let decode = |ttl, duration| {
+            let before = now();
+            let token =
+                issue_playback_ticket(Some("test-key"), ttl, 7, "uuid-1", duration).unwrap();
+            let after = now();
+            let claims = verify_ticket(&token, b"test-key").unwrap();
+            (claims, before, after)
+        };
+
+        // 配置的正数下限生效（未知时长）。
+        let (claims, before, after) = decode(120, None);
+        assert_eq!(claims.uuid, "uuid-1");
+        assert_eq!(claims.user_id, 7);
+        assert!((before + 120..=after + 120).contains(&claims.exp));
+
+        // 已知 2 小时时长：配置的 120 秒下限不截断，改用「时长 + 1 小时」。
+        let (claims, before, after) = decode(120, Some(7200));
+        assert!((before + 10_800..=after + 10_800).contains(&claims.exp));
+
+        // 非法配置 0 回退默认 6 小时。
+        let (claims, before, after) = decode(0, None);
+        let default = emrs_core::playback::PLAYBACK_TICKET_TTL.as_secs();
+        assert!((before + default..=after + default).contains(&claims.exp));
+
+        // 极端配置与时长：饱和取大与过期时间相加均不溢出。
+        let (claims, before, after) = decode(i64::MAX, Some(i64::MAX));
+        let expected = (i64::MAX as u64).saturating_add(3600);
+        assert!((before + expected..=after + expected).contains(&claims.exp));
     }
 }

@@ -480,6 +480,7 @@ async fn item_detail(st: &AppState, ctx: AuthContext, item_id: i64) -> Response 
             attach_media_sources(
                 &st.db,
                 st.cfg.playback.signing_key.as_deref(),
+                st.cfg.playback.ticket_ttl_secs,
                 ctx.user_id,
                 &item,
                 &mut v,

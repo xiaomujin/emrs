@@ -89,16 +89,7 @@ async fn test_state_with(pipeline_enabled: bool, tmdb_api_key: &str) -> AppState
         http: Arc::new(emrs_infra::http_client::HttpClient::none()),
         jobs: Arc::new(emrs_service::job::JobManager::new()),
         watcher: Arc::new(emrs_infra::watcher::LibraryWatcher::new(db.clone())),
-        block_cache: Arc::new(emrs_infra::block_cache::BlockCache::new(
-            emrs_infra::block_cache::BlockCacheConfig::default(),
-        )),
         pipeline,
-        cache_facade: Arc::new(emrs_infra::cache::CacheFacade::new(Arc::new(
-            emrs_infra::cache::TwoTierCache::new(
-                Arc::new(emrs_infra::cache::MemoryCache::new()),
-                None,
-            ),
-        ))),
     }
 }
 

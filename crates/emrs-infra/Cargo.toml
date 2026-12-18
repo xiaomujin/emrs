@@ -2,11 +2,12 @@
 name = "emrs-infra"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
 emrs-core.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "fs", "io-util", "time", "process"] }
+tokio = { workspace = true, features = ["process"] }
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
@@ -20,12 +21,9 @@ notify.workspace = true
 ffmpeg-sidecar.workspace = true
 chrono.workspace = true
 uuid.workspace = true
-rand.workspace = true
-filetime.workspace = true
 quick-xml.workspace = true
 regex.workspace = true
-sha2.workspace = true
-dashmap.workspace = true
 
 [dev-dependencies]
+filetime.workspace = true
 tempfile = "3"

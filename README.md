@@ -1,6 +1,6 @@
 # EMRS
 
-Emby 兼容媒体服务器（Rust 实现）。目标：让 Emby 客户端（Infuse 等）直接对接——登录、媒体库、条目、播放、收藏/进度、扫描入库、云盘 302 全走 Emby 线协议。
+Emby 兼容媒体服务器（Rust 实现）。目标：让 Emby 客户端（Infuse 等）直接对接——登录、媒体库、条目、播放、收藏/进度、扫描入库、云盘直链 307 全走 Emby 线协议。
 
 ## Docker 用法
 
@@ -127,3 +127,13 @@ chmod +x emrs-v0.1.0-x86_64-unknown-linux-musl
 ```
 
 首次运行若当前目录无 `emrs.yml`，程序会写入默认配置后退出并提示「请修改配置后重新启动」——按提示改完再启动即可。
+
+## 配置与播放行为（`emrs.yml`）
+
+默认配置见 `crates/emrs-core/resource/default.yml`，监听端口默认 **8086**。密钥类字段只从 `emrs.yml` 读取，不读环境变量。
+
+- **播放票据** `playback.ticket_ttl_secs`：默认 **21600 秒（6 小时）**，作为有效期下限；已知媒体时长时取 max(本值, 时长 + 1 小时)，长片不会被截断；非正值回退默认 6 小时。它作用于条目详情与 PlaybackInfo 中 `MediaSources[].DirectStreamUrl` 的 `/s/{ticket}` 短票据。
+- **直链缓存** `playback.redirect_cache_ttl_secs`：默认 10800 秒（3 小时）；设为 `0` 时既不读取也不写入缓存。远端/STRM 直链取流返回 **307** 到解析后的地址；本地源按 Range 返回 200/206。
+- **图片** `http.image_proxy`：默认 `false` 时返回 **308** 到图片原始 URL（缩放参数不生效）；设为 `true` 时由本机下载并直接返回图片字节。
+- **后台流水线**为三阶段：Scan（扫描落库）→ Probe（探测流信息）→ Scrape（刮削元数据）。
+- **已移除且不再生效的旧字段**：`cache.default_ttl_secs`、`cloud.drivers`。旧 `emrs.yml` 中保留这些字段仍可正常加载（解析时忽略），无需手工删除，但修改它们不会产生任何效果。

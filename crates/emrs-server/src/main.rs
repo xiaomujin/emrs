@@ -37,7 +37,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::Parser;
 use emrs_core::config::Config;
-use emrs_infra::cache::{self, CacheFacade};
+use emrs_infra::cache;
 use emrs_infra::db::Db;
 use emrs_infra::http_client::{HttpClient, Outbound};
 use emrs_server::{AppState, router};
@@ -111,22 +111,6 @@ async fn main() -> Result<()> {
         db.clone(),
         pipeline.clone(),
     ));
-    let block_cache = Arc::new(emrs_infra::block_cache::BlockCache::new(
-        emrs_infra::block_cache::BlockCacheConfig::default(),
-    ));
-
-    // 缓存门面（two-tier: moka L2 → redis L1 → DB）
-    // L2 = 当前 cache 实例（memory/redis/valkey），L1 = None（单层即满足，多层时按需扩展）
-    let two_tier = Arc::new(emrs_infra::cache::TwoTierCache::new(cache.clone(), None));
-    let cache_facade = Arc::new(CacheFacade::new(two_tier));
-    // 启动预热（library:all / genre:all / settings），失败不阻断启动
-    let cf_clone = cache_facade.clone();
-    let db_clone = db.clone();
-    tokio::spawn(async move {
-        emrs_infra::cache::preheat(&cf_clone, &db_clone).await;
-        tracing::info!("缓存预热完成");
-    });
-
     // 流水线启动（构造在 watcher 之前，见上）
     pipeline.start();
     // HTTP 关闭后用于终止目录监听并有限等待后台流水线退出。
@@ -141,9 +125,7 @@ async fn main() -> Result<()> {
         http,
         jobs,
         watcher,
-        block_cache,
         pipeline,
-        cache_facade,
     };
     let app = router(state);
 

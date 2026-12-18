@@ -55,6 +55,7 @@ async fn playback_info_core(st: &AppState, ctx: AuthContext, id: String) -> Resp
             match crate::emby::media_sources_json_all(
                 &st.db,
                 st.cfg.playback.signing_key.as_deref(),
+                st.cfg.playback.ticket_ttl_secs,
                 ctx.user_id,
                 &sources,
             )

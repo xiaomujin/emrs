@@ -16,7 +16,8 @@ cache:
   backend: "memory"
   # redis/valkey 时必填，memory 时忽略
   # url: "redis://127.0.0.1:6379"
-  default_ttl_secs: 3600
+  # 兼容说明：旧版 cache.default_ttl_secs 与 cloud.drivers 已无消费方并移除；
+  # 旧 emrs.yml 中残留这些字段会被忽略，不影响启动。
 
 emby:
   server_id: "EMRS"
@@ -26,18 +27,17 @@ emby:
 playback:
   # 播放票据签名密钥（必填，否则无法签发播放票据 /s/{ticket}）。从本文件读取。
   signing_key: "emrs_signing_key"
-  ticket_ttl_secs: 3600
+  # 播放票据有效期下限（秒），默认 6 小时。正数生效，<=0 回退默认 6 小时；
+  # 已知媒体时长时取 max(本值, 时长+1 小时)，长片不会被截断。
+  ticket_ttl_secs: 21600
+  # 直链解析结果缓存 TTL（秒），默认 10800；0 表示不读不写直链缓存。
   redirect_cache_ttl_secs: 10800
+  # 远端/STRM 直链取流返回 307；本地源按 Range 返回 200/206。
   # strm/http 直链播放期缺流信息时异步 ffprobe 回填（当前请求不阻塞，
   # 同条目下次请求即有完整流信息/时长）。
   strm_probe_backfill: true
   # 单次 strm 后台 ffprobe 探测超时（秒），远端 URL 挂起时兜底。
   strm_probe_timeout_secs: 30
-
-cloud:
-  # 启用的 driver 列表（当前仅 http 直链 302）
-  drivers:
-    - "http"
 
 tmdb:
   # TMDB v3 API key 或 v4 Bearer token（以 eyJ 开头自动识别）。为空则刮削静默跳过。
@@ -60,12 +60,12 @@ http:
   #   - "3.170.19.19 api.tmdb.org"
   #   - "143.244.60.195 image.tmdb.org"
   # 是否本机代理获取图片（/Items/{id}/Images）。
-  # false（默认）：301 重定向到图片原始 URL，客户端直连上游，省本机带宽；
+  # false（默认）：308 重定向到图片原始 URL，客户端直连上游，省本机带宽；
   #   重定向模式下 maxWidth/maxHeight/quality 缩放参数不生效。
   # true：本机下载后返回（客户端访问不了图源、或需要缩放时开启，可配合上面 proxy/hosts）。
   image_proxy: false
 
-# 四阶段流水线（Scan → Probe → Scrape 后台轮询）：
+# 三阶段流水线（Scan → Probe → Scrape 后台轮询）：
 #   Scan 落物理事实 → Probe 消费 media_source(status='pending') 回填流信息
 #   → Scrape 消费 item(scrape_status='pending') 匹配 TMDB 回填元数据
 pipeline:

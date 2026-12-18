@@ -2,6 +2,7 @@
 name = "emrs-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
@@ -16,9 +17,7 @@ rust-embed.workspace = true
 bcrypt.workspace = true
 rand.workspace = true
 sha2.workspace = true
-uuid.workspace = true
 jsonwebtoken.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
 temp-env = "0.3"

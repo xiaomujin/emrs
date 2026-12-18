@@ -7,6 +7,8 @@
 //! 两个视频入口各自解析参数与鉴权后共用 `play_media`：查库、路径分派、
 //! 直链解析与本地 Range 服务 [`serve_local_file`] 均只有一份实现。
 
+use std::time::Duration;
+
 use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::http::{StatusCode, header};
@@ -68,7 +70,8 @@ async fn ticket_play(
 /// GET|HEAD /Videos/{uuid}/{name}：视频播放。
 ///
 /// - 本地源（path_type='local'）：Range 流式服务（206/200）
-/// - 其余（http/https 直链）：307 到直链（结果写 Cache，TTL 10 分钟）
+/// - 其余（http/https 直链）：307 到直链（直链缓存是否读写及其 TTL 由
+///   `playback.redirect_cache_ttl_secs` 决定，0 表示不读不写）
 async fn play_video(
     State(st): State<AppState>,
     axum::Extension(ctx): axum::Extension<AuthContext>,
@@ -98,7 +101,7 @@ fn range_header(req: &Request) -> Option<String> {
 /// 媒体验证后的统一取流：按 uuid 查库，再分派本地 Range、驱动直链或原样 http 直链。
 ///
 /// 短票据入口与认证 `/Videos` 入口在各自完成参数解析、鉴权后都调用本函数，
-/// 数据库查找、路径类型分派、直链解析（结果由路由器写入缓存）与本地 Range
+/// 数据库查找、路径类型分派、直链解析（TTL 非 0 时由路由器读写缓存）与本地 Range
 /// 响应只有这一份实现。`user_id`/`device_id` 供驱动解析直链使用，票据入口无设备 id。
 async fn play_media(
     st: &AppState,
@@ -137,7 +140,11 @@ async fn play_media(
                 user_id,
                 device_id,
             };
-            let router = PlaybackRouter::new(st.drivers.clone(), st.cache.clone());
+            let router = PlaybackRouter::new(
+                st.drivers.clone(),
+                st.cache.clone(),
+                Duration::from_secs(st.cfg.playback.redirect_cache_ttl_secs),
+            );
             match router.resolve_direct(&play_req).await {
                 Ok(Some(direct_url)) => Redirect::temporary(&direct_url).into_response(),
                 Ok(None) => {

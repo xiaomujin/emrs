@@ -64,9 +64,6 @@ async fn test_state() -> AppState {
         http: Arc::new(emrs_infra::http_client::HttpClient::none()),
         jobs: Arc::new(emrs_service::job::JobManager::new()),
         watcher: Arc::new(emrs_infra::watcher::LibraryWatcher::new(db.clone())),
-        block_cache: Arc::new(emrs_infra::block_cache::BlockCache::new(
-            emrs_infra::block_cache::BlockCacheConfig::default(),
-        )),
         pipeline: Arc::new(emrs_service::importer::pipeline::Pipeline::new(
             db.clone(),
             emrs_core::config::PipelineConfig {
@@ -76,18 +73,48 @@ async fn test_state() -> AppState {
             String::new(),
             emrs_infra::http_client::Outbound::none(),
         )),
-        cache_facade: Arc::new(emrs_infra::cache::CacheFacade::new(Arc::new(
-            emrs_infra::cache::TwoTierCache::new(
-                Arc::new(emrs_infra::cache::MemoryCache::new()),
-                None,
-            ),
-        ))),
     }
 }
 
 async fn json_body(res: axum::response::Response) -> Value {
     let bytes = res.into_body().collect().await.unwrap().to_bytes();
     serde_json::from_slice(&bytes).unwrap()
+}
+
+/// 发带可选 token、可选 JSON 体的请求；不预先断言状态码，由调用方核对。
+async fn send_json_request(
+    app: &axum::Router,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> axum::response::Response {
+    let mut req = Request::builder().method(method).uri(path);
+    if let Some(token) = token {
+        req = req.header("X-Emby-Token", token);
+    }
+    let body = match body {
+        Some(value) => {
+            req = req.header("content-type", "application/json");
+            Body::from(value.to_string())
+        }
+        None => Body::empty(),
+    };
+    app.clone().oneshot(req.body(body).unwrap()).await.unwrap()
+}
+
+/// 管理员登录（测试库中 alice 角色为 admin），返回管理会话 token。
+async fn admin_token(app: &axum::Router) -> String {
+    let res = send_json_request(
+        app,
+        "POST",
+        "/admin/login",
+        None,
+        Some(json!({"username": "alice", "password": "pw123"})),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    json_body(res).await["token"].as_str().unwrap().to_string()
 }
 
 /// 在隔离库中插入指定类型的条目并返回数值 id。
@@ -103,6 +130,29 @@ async fn insert_item(state: &AppState, item_type: &str, title: &str) -> i64 {
 /// 在隔离库中插入一个电影条目并返回数值 id。
 async fn insert_movie(state: &AppState, title: &str) -> i64 {
     insert_item(state, "movie", title).await
+}
+
+/// 为电影插入一条本地媒体源夹具；`duration_secs` 写入 media_source.file_duration。
+async fn insert_media_source(
+    state: &AppState,
+    item_id: i64,
+    uuid: &str,
+    duration_secs: Option<i64>,
+) {
+    sqlx::query(
+        "INSERT INTO media_source (uuid, item_id, name, status, protocol, path, container, \
+         file_size, file_duration, metadata, chapters, created_at, updated_at) \
+         VALUES (?, ?, ?, 'ok', 'file', ?, 'mkv', 10, ?, '[]', '[]', \
+         '2026-01-01T00:00:00.0000000Z', '2026-01-01T00:00:00.0000000Z')",
+    )
+    .bind(uuid)
+    .bind(item_id)
+    .bind(format!("{uuid}.mkv"))
+    .bind(format!("D:/ttl-fixture/{uuid}.mkv"))
+    .bind(duration_secs)
+    .execute(state.db.pool())
+    .await
+    .unwrap();
 }
 
 /// 读回真实用户进度行（无行返回 None）。
@@ -936,4 +986,238 @@ async fn security_headers_present() {
     assert_eq!(h.get("x-content-type-options").unwrap(), "nosniff");
     assert_eq!(h.get("x-frame-options").unwrap(), "DENY");
     assert!(h.get("content-security-policy").is_some());
+}
+
+// ---------- Admin 仅根级挂载 / 管理设置 / 签票 TTL ----------
+
+#[tokio::test]
+async fn admin_routes_are_root_only_and_keep_auth() {
+    let state = test_state().await;
+    let app = router(state);
+
+    // 登录仍公开，且只挂在根级。
+    let res = send_json_request(
+        &app,
+        "POST",
+        "/admin/login",
+        None,
+        Some(json!({"username": "alice", "password": "pw123"})),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let token = json_body(res).await["token"].as_str().unwrap().to_string();
+
+    // 管理页面只在根级可达。
+    for path in ["/admin", "/admin/", "/admin/index.html"] {
+        let res = send_json_request(&app, "GET", path, None, None).await;
+        assert_eq!(res.status(), StatusCode::OK, "{path} 应返回管理后台页面");
+    }
+    // 管理 JSON API 保留 authGuard：无 token 401，带管理 token 200。
+    let res = send_json_request(&app, "GET", "/admin/settings", None, None).await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    let res = send_json_request(&app, "GET", "/admin/settings", Some(&token), None).await;
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // 管理页面、登录与 JSON API 均不参与 Emby 三重前缀。
+    for prefix in ["/emby", "/emby/emby"] {
+        for path in [
+            format!("{prefix}/admin"),
+            format!("{prefix}/admin/"),
+            format!("{prefix}/admin/index.html"),
+        ] {
+            // 带上有效管理 token，越过该前缀既有鉴权兜底后仍是 404（路由确实未挂载）。
+            let res = send_json_request(&app, "GET", &path, Some(&token), None).await;
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path} 不应存在");
+        }
+        let res = send_json_request(
+            &app,
+            "POST",
+            &format!("{prefix}/admin/login"),
+            Some(&token),
+            Some(json!({"username": "alice", "password": "pw123"})),
+        )
+        .await;
+        assert_eq!(
+            res.status(),
+            StatusCode::NOT_FOUND,
+            "{prefix}/admin/login 不应存在"
+        );
+        let res = send_json_request(
+            &app,
+            "GET",
+            &format!("{prefix}/admin/settings"),
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(
+            res.status(),
+            StatusCode::NOT_FOUND,
+            "{prefix}/admin/settings 不应存在"
+        );
+        // 对照：Emby API 仍三前缀可达。
+        let res = send_json_request(
+            &app,
+            "GET",
+            &format!("{prefix}/System/Info/Public"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            res.status(),
+            StatusCode::OK,
+            "{prefix} 的 Emby API 应仍可达"
+        );
+    }
+}
+
+#[tokio::test]
+async fn admin_settings_put_is_incremental_and_deletes_with_null() {
+    let state = test_state().await;
+    let app = router(state);
+    let token = admin_token(&app).await;
+
+    // 首次写入 4 个键。
+    let res = send_json_request(
+        &app,
+        "PUT",
+        "/admin/settings",
+        Some(&token),
+        Some(json!({"keep": "old", "change": "old", "remove": "gone", "empty": ""})),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let v = json_body(res).await;
+    assert_eq!(v["updated"], 4);
+    assert_eq!(v["deleted"], 0);
+
+    // 增量补丁：只改 change、显式 null 删 remove、added 写空串；未列出的键保留。
+    let res = send_json_request(
+        &app,
+        "PUT",
+        "/admin/settings",
+        Some(&token),
+        Some(json!({"change": "new", "remove": null, "added": ""})),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let v = json_body(res).await;
+    assert_eq!(v["updated"], 2);
+    assert_eq!(v["deleted"], 1);
+
+    let res = send_json_request(&app, "GET", "/admin/settings", Some(&token), None).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let settings = json_body(res).await["settings"].clone();
+    assert_eq!(
+        settings,
+        json!({"added": "", "change": "new", "empty": "", "keep": "old"}),
+        "补丁不得清除未列出的键，显式 null 删除的键不应再出现"
+    );
+
+    // 删除不存在的键：删除计数为 0，其余数据不变。
+    let res = send_json_request(
+        &app,
+        "PUT",
+        "/admin/settings",
+        Some(&token),
+        Some(json!({"missing": null})),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let v = json_body(res).await;
+    assert_eq!(v["updated"], 0);
+    assert_eq!(v["deleted"], 0);
+    let res = send_json_request(&app, "GET", "/admin/settings", Some(&token), None).await;
+    assert_eq!(json_body(res).await["settings"], settings);
+}
+
+/// `playback.ticket_ttl_secs` 经条目详情与 PlaybackInfo 的共同签票路径生效：
+/// 正数为下限；已知媒体时长 + 1h 不截断；非法值 0 回退默认 6h。
+#[tokio::test]
+async fn playback_ticket_ttl_config_reaches_detail_and_playback_info() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use emrs_core::playback::PLAYBACK_TICKET_TTL;
+    use emrs_core::playback::ticket::verify_ticket;
+
+    const SIGNING_KEY: &str = "emrs_signing_key";
+    let state = test_state().await;
+    let unknown = insert_movie(&state, "TTL Unknown").await;
+    insert_media_source(
+        &state,
+        unknown,
+        "00000000-0000-4000-8000-000000000053",
+        None,
+    )
+    .await;
+    let long = insert_movie(&state, "TTL Long").await;
+    insert_media_source(
+        &state,
+        long,
+        "00000000-0000-4000-8000-000000000054",
+        Some(7200),
+    )
+    .await;
+
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let app_with_ttl = |ttl: i64| {
+        let mut state = state.clone();
+        let mut cfg = (*state.cfg).clone();
+        cfg.playback.ticket_ttl_secs = ttl;
+        state.cfg = Arc::new(cfg);
+        router(state)
+    };
+    let assert_ticket_ttl = |label: &str, body: &Value, before: u64, after: u64, expected: u64| {
+        let sources = body["MediaSources"].as_array().expect("应有 MediaSources");
+        assert!(!sources.is_empty(), "{label} 应至少返回一个媒体源");
+        for source in sources {
+            let url = source["DirectStreamUrl"].as_str().unwrap();
+            let ticket = url
+                .strip_prefix("/s/")
+                .unwrap_or_else(|| panic!("{label} 的 DirectStreamUrl 应为 /s/{{ticket}}: {url}"));
+            let claims = verify_ticket(ticket, SIGNING_KEY.as_bytes()).unwrap();
+            assert!(
+                (before + expected..=after + expected).contains(&claims.exp),
+                "{label} 票据有效期应为 {expected}s，实际 exp-now≈{}",
+                claims.exp.saturating_sub(before)
+            );
+        }
+    };
+
+    // 1) 指定正数 120s：未知时长来源的两条路径票据都以它为有效期。
+    let app = app_with_ttl(120);
+    let api = UserApi::login(&app, "dev-ttl").await;
+    let before = now();
+    let detail = api.get(&format!("/Users/1/Items/i-{unknown}")).await;
+    let playback = api.get(&format!("/Items/i-{unknown}/PlaybackInfo")).await;
+    let after = now();
+    assert_ticket_ttl("详情", &detail, before, after, 120);
+    assert_ticket_ttl("PlaybackInfo", &playback, before, after, 120);
+
+    // 2) 同一 120s 下限遇到已知 2h 时长：两条路径都取 7200 + 3600 = 10800s，不截断。
+    let app = app_with_ttl(120);
+    let api = UserApi::login(&app, "dev-ttl").await;
+    let before = now();
+    let detail = api.get(&format!("/Users/1/Items/i-{long}")).await;
+    let playback = api.get(&format!("/Items/i-{long}/PlaybackInfo")).await;
+    let after = now();
+    assert_ticket_ttl("详情", &detail, before, after, 10_800);
+    assert_ticket_ttl("PlaybackInfo", &playback, before, after, 10_800);
+
+    // 3) 非法值 0：详情与 PlaybackInfo 均回退默认 6h。
+    let app = app_with_ttl(0);
+    let api = UserApi::login(&app, "dev-ttl").await;
+    let before = now();
+    let detail = api.get(&format!("/Users/1/Items/i-{unknown}")).await;
+    let playback = api.get(&format!("/Items/i-{unknown}/PlaybackInfo")).await;
+    let after = now();
+    let default = PLAYBACK_TICKET_TTL.as_secs();
+    assert_ticket_ttl("详情", &detail, before, after, default);
+    assert_ticket_ttl("PlaybackInfo", &playback, before, after, default);
 }

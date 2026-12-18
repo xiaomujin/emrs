@@ -64,9 +64,6 @@ async fn test_state() -> AppState {
         http: Arc::new(emrs_infra::http_client::HttpClient::none()),
         jobs: Arc::new(emrs_service::job::JobManager::new()),
         watcher: Arc::new(emrs_infra::watcher::LibraryWatcher::new(db.clone())),
-        block_cache: Arc::new(emrs_infra::block_cache::BlockCache::new(
-            emrs_infra::block_cache::BlockCacheConfig::default(),
-        )),
         pipeline: Arc::new(emrs_service::importer::pipeline::Pipeline::new(
             db.clone(),
             emrs_core::config::PipelineConfig {
@@ -76,12 +73,6 @@ async fn test_state() -> AppState {
             String::new(),
             emrs_infra::http_client::Outbound::none(),
         )),
-        cache_facade: Arc::new(emrs_infra::cache::CacheFacade::new(Arc::new(
-            emrs_infra::cache::TwoTierCache::new(
-                Arc::new(emrs_infra::cache::MemoryCache::new()),
-                None,
-            ),
-        ))),
     }
 }
 
@@ -149,12 +140,68 @@ async fn http_direct_302_with_cache() {
     assert_eq!(
         state.cache.get(cache_key).await.as_deref(),
         Some("https://cdn.example.com/bbb-2008.mp4"),
-        "直链应写入缓存（TTL 10 分钟）"
+        "TTL 非 0 时直链应写入缓存"
     );
 
     // 第二次播放：缓存命中仍 307
     let res = app.clone().oneshot(auth_get(&path, API_KEY)).await.unwrap();
     assert_eq!(res.status(), StatusCode::TEMPORARY_REDIRECT);
+}
+
+/// `playback.redirect_cache_ttl_secs = 0`：直链仍 307，但不读取也不写入直链缓存。
+#[tokio::test]
+async fn http_direct_307_skips_cache_when_ttl_zero() {
+    let mut state = test_state().await;
+    let mut cfg = (*state.cfg).clone();
+    cfg.playback.redirect_cache_ttl_secs = 0;
+    state.cfg = Arc::new(cfg);
+    import_library(
+        &state,
+        "https://cdn.example.com/bbb-2008.mp4\n",
+        "LibHttpNoCache",
+    )
+    .await;
+
+    let app = router(state.clone());
+    let uuid = movie_uuid(&state).await;
+    let path = format!("/Videos/{uuid}/stream.mp4");
+    let cache_key = "direct:url:https://cdn.example.com/bbb-2008.mp4";
+    // 预置陈旧缓存：TTL 为 0 时不得读取它，仍应回源得到当前直链。
+    state
+        .cache
+        .set(
+            cache_key,
+            "https://stale.example.com/old.mp4",
+            std::time::Duration::from_secs(600),
+        )
+        .await
+        .unwrap();
+
+    let res = app.clone().oneshot(auth_get(&path, API_KEY)).await.unwrap();
+    assert_eq!(
+        res.status(),
+        StatusCode::TEMPORARY_REDIRECT,
+        "TTL 为 0 时直链播放仍应 307"
+    );
+    assert_eq!(
+        res.headers().get("location").and_then(|v| v.to_str().ok()),
+        Some("https://cdn.example.com/bbb-2008.mp4"),
+        "TTL 为 0 时应跳过缓存直接回源"
+    );
+    assert_eq!(
+        state.cache.get(cache_key).await.as_deref(),
+        Some("https://stale.example.com/old.mp4"),
+        "TTL 为 0 时不应改写既有缓存"
+    );
+
+    // 空缓存下同样不写入。
+    state.cache.delete(cache_key).await.unwrap();
+    let res = app.oneshot(auth_get(&path, API_KEY)).await.unwrap();
+    assert_eq!(res.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert!(
+        state.cache.get(cache_key).await.is_none(),
+        "TTL 为 0 时不应写入直链缓存"
+    );
 }
 
 /// 创建本用例独占的临时根目录（进程内序号避免与同前缀用例复用同一目录）。

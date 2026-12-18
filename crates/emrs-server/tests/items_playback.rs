@@ -71,9 +71,6 @@ async fn test_state() -> AppState {
         http: Arc::new(emrs_infra::http_client::HttpClient::none()),
         jobs: Arc::new(emrs_service::job::JobManager::new()),
         watcher: Arc::new(emrs_infra::watcher::LibraryWatcher::new(db.clone())),
-        block_cache: Arc::new(emrs_infra::block_cache::BlockCache::new(
-            emrs_infra::block_cache::BlockCacheConfig::default(),
-        )),
         pipeline: Arc::new(emrs_service::importer::pipeline::Pipeline::new(
             db.clone(),
             emrs_core::config::PipelineConfig {
@@ -83,12 +80,6 @@ async fn test_state() -> AppState {
             String::new(),
             emrs_infra::http_client::Outbound::none(),
         )),
-        cache_facade: Arc::new(emrs_infra::cache::CacheFacade::new(Arc::new(
-            emrs_infra::cache::TwoTierCache::new(
-                Arc::new(emrs_infra::cache::MemoryCache::new()),
-                None,
-            ),
-        ))),
     }
 }
 
